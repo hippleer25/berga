@@ -10,6 +10,7 @@ import os
 import re as _re
 from database.init_db import get_db
 from rss.parser import parse_and_save_feed_async
+from system.backup import run_mysql_backup
 from intelligence.cluster import compute_weekly_events, set_cached_events, load_events_from_db
 from intelligence.cluster_store import build_reverse_index, set_cluster_index
 from intelligence.embeddings import get_qdrant_client, COLLECTION_NAME, get_current_fingerprint
@@ -1022,6 +1023,16 @@ async def generate_chat_title(ctx, user_id: int, conversation_id: int):
     return await asyncio.to_thread(_generate_chat_title_sync, user_id, conversation_id)
 
 
+# ── Database backup ────────────────────────────────────────────────────────────
+
+async def create_database_backup(ctx):
+    """Daily consistent MySQL dump (gzip SQL) into the /backups volume.
+
+    See system/backup.py — pure-Python dump, retention and Redis status.
+    """
+    return await asyncio.to_thread(run_mysql_backup)
+
+
 # ── Worker lifecycle ───────────────────────────────────────────────────────────
 
 def _wait_for_db_sync() -> None:
@@ -1104,8 +1115,10 @@ class WorkerSettings:
         refresh_auto_tags,
         refresh_auto_tags_for_users,
         generate_chat_title,
+        create_database_backup,
     ]
     cron_jobs = [
+        cron(create_database_backup, hour=2, minute=0, timeout=1800),
         cron(refresh_stale_feeds, hour=REFRESH_CRON_HOURS, minute=0),
         cron(refresh_weekly_events, hour=REFRESH_CRON_HOURS, minute=30),
         cron(refresh_all_publisher_freq, hour=3, minute=0),

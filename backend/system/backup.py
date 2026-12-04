@@ -1,0 +1,362 @@
+"""
+system/backup.py — Lightweight MySQL backups.
+
+Takes a consistent, point-in-time dump of the whole MySQL database using the
+same pure-Python driver that already serves the app (mysql-connector-python):
+no extra binaries, no new dependencies. The consistent snapshot is opened with
+`START TRANSACTION WITH CONSISTENT SNAPSHOT` — the exact mechanism
+`mysqldump --single-transaction` uses — so InnoDB readers/writers are never
+blocked while we read.
+
+Each backup is one self-contained SQL file, gzipped on the fly:
+
+    /backups/berga_db_<UTC timestamp>.sql.gz
+
+Restorable on any MySQL/MariaDB with nothing but the `mysql` client:
+
+    gunzip -c berga_db_<ts>.sql.gz | mysql -u USER -p DB_NAME
+
+The file is streamed to a temp name and atomically renamed only after passing
+a full gzip read-through, so a truncated dump can never be mistaken for a
+valid backup. Retention keeps the N most recent dumps plus one per ISO week.
+The outcome is recorded in Redis (`system:backup:last`, fail-soft) for the
+upcoming status UI.
+
+Deliberately out of scope: Qdrant (regenerable via `reembed_all` from MySQL)
+and Redis caches (regenerable by design).
+
+Env knobs (all optional):
+    BACKUP_DIR           default "/backups"
+    BACKUP_KEEP_DAILY    default 7   (most recent dumps always kept)
+    BACKUP_KEEP_WEEKLY   default 4   (one dump per older ISO week)
+"""
+
+from __future__ import annotations
+
+import gzip
+import logging
+import os
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+logger = logging.getLogger(__name__)
+
+BACKUP_DIR = os.getenv("BACKUP_DIR", "/backups")
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s, falling back to %d", name, default)
+        return default
+
+
+KEEP_DAILY = _int_env("BACKUP_KEEP_DAILY", 7)
+KEEP_WEEKLY = _int_env("BACKUP_KEEP_WEEKLY", 4)
+
+FILE_PREFIX = "berga_db_"
+_FILE_TS_FMT = "%Y%m%dT%H%M%SZ"
+# Only files we generated are ever eligible for deletion.
+_FILE_RE_TMPL = rf"^{FILE_PREFIX}(\d{{8}}T\d{{6}}Z)\.sql\.gz$"
+
+STATUS_KEY = "system:backup:last"
+MIN_VALID_BYTES = 1024  # a schema-only dump of Berga is well above this
+INSERT_CHUNK = 200  # rows per multi-row INSERT statement
+
+_ESCAPE_TABLE = str.maketrans({
+    "\\": "\\\\", "'": "\\'", '"': '\\"', "\n": "\\n",
+    "\r": "\\r", "\0": "\\0", "\x1a": "\\Z",
+})
+
+
+def _qid(name: str) -> str:
+    """Backtick-quoted SQL identifier (table/column names)."""
+    return "`" + name.replace("`", "``") + "`"
+
+
+def _sql_value(v) -> str:
+    """Render a Python value as a SQL literal.
+
+    str.translate-based escaping covers the MySQL backslash-escape set
+    (backslash, quote, NUL, newline, CR, Ctrl-Z) for all string-ish data,
+    including JSON columns, which mysql-connector returns as str. BLOB
+    columns arrive as bytes and go out as hex literals (charset-proof).
+    Zero/invalid dates surface as raw strings from the driver and round-trip
+    as plain string literals — the dump header clears SQL_MODE so the
+    server's strict mode never rejects them on restore.
+    """
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float, Decimal)):
+        return str(v)
+    if isinstance(v, bytes):
+        return "X'" + v.hex().upper() + "'" if v else "''"
+    if isinstance(v, datetime):
+        return _escape_str(v.isoformat(sep=" "))
+    if isinstance(v, date):
+        return _escape_str(v.isoformat())
+    if isinstance(v, timedelta):  # MySQL TIME columns
+        total = int(v.total_seconds())
+        sign = "-" if total < 0 else ""
+        total = abs(total)
+        return _escape_str(
+            f"{sign}{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+        )
+    return _escape_str(str(v))
+
+
+def _escape_str(s: str) -> str:
+    return "'" + s.translate(_ESCAPE_TABLE) + "'"
+
+
+def _connect():
+    """Dedicated read connection — same creds as the app pool.
+
+    Not the shared pool: a dump may run for minutes and must never occupy a
+    pooled slot (pool size is small and shared with the API process).
+    """
+    import mysql.connector
+
+    db_host = os.environ.get("DB_HOST", "127.0.0.1")
+    try:
+        db_port = int(os.environ.get("DB_PORT", "3306"))
+    except ValueError:
+        db_port = 3306
+    cnx = mysql.connector.connect(
+        host=db_host,
+        port=db_port,
+        user=os.environ.get("DB_USER"),
+        password=os.environ.get("DB_PASSWORD"),
+        database=os.environ.get("DB_NAME", ""),
+        charset="utf8mb4",
+        connect_timeout=10,
+    )
+    cnx.autocommit = False
+    return cnx
+
+
+# ── Dump writing ───────────────────────────────────────────────────────────────
+
+_HEADER = """-- Berga MySQL backup {ts}
+-- Generated by system/backup.py (consistent InnoDB snapshot).
+-- Restore: gunzip -c <this file> | mysql -u USER -p DB_NAME
+SET NAMES utf8mb4;
+SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='';
+SET FOREIGN_KEY_CHECKS=0;
+"""
+
+_FOOTER = """SET FOREIGN_KEY_CHECKS=1;
+SET SQL_MODE=@OLD_SQL_MODE;
+"""
+
+
+def _dump_database(cnx, out) -> int:
+    """Write full DDL+data for every base table; returns total row count."""
+    cursor = cnx.cursor()
+    cursor.execute("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'")
+    tables = sorted(row[0] for row in cursor.fetchall())
+    cursor.close()
+    if not tables:
+        raise RuntimeError("database has no base tables")
+
+    total_rows = 0
+    for table in tables:
+        cursor = cnx.cursor()
+        cursor.execute(f"SHOW CREATE TABLE {_qid(table)}")
+        row = cursor.fetchone()
+        cursor.close()
+        if not row:
+            raise RuntimeError(f"SHOW CREATE TABLE returned nothing for {table!r}")
+        out.write(f"DROP TABLE IF EXISTS {_qid(table)};\n")
+        out.write(row[1] + ";\n\n")
+
+        # Streaming (unbuffered) cursor: rows are fetched in batches, memory
+        # stays constant regardless of table size.
+        cursor = cnx.cursor(buffered=False)
+        cursor.execute(f"SELECT * FROM {_qid(table)}")
+        columns = [d[0] for d in cursor.description]
+        prefix = (
+            f"INSERT INTO {_qid(table)} "
+            f"({', '.join(_qid(c) for c in columns)}) VALUES "
+        )
+        rows_written = 0
+        while True:
+            batch = cursor.fetchmany(INSERT_CHUNK)
+            if not batch:
+                break
+            out.write(
+                prefix
+                + ",".join(
+                    "(" + ",".join(_sql_value(v) for v in r) + ")" for r in batch
+                )
+                + ";\n"
+            )
+            rows_written += len(batch)
+        cursor.close()
+        out.write("\n")
+        total_rows += rows_written
+        logger.info("backup: dumped %s (%d rows)", table, rows_written)
+    return total_rows
+
+
+# ── Validation & retention ─────────────────────────────────────────────────────
+
+def _verify_gzip(path: str) -> int:
+    """Full read-through; gzip's CRC chain catches any truncation/corruption."""
+    size = 0
+    with gzip.open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+    if size < MIN_VALID_BYTES:
+        raise RuntimeError(f"dump implausibly small ({size} bytes)")
+    return size
+
+
+def _rotate_backups() -> tuple[int, int]:
+    """Grandfather-father-son retention. Returns (kept, deleted)."""
+    entries = []
+    for name in os.listdir(BACKUP_DIR):
+        m = re.fullmatch(_FILE_RE_TMPL, name)
+        if m:
+            entries.append((m.group(1), name))
+    entries.sort(reverse=True)  # ts strings sort chronologically
+
+    keep = {name for _, name in entries[: max(KEEP_DAILY, 1)]}
+    seen_weeks: set = set()
+    for ts, name in entries[max(KEEP_DAILY, 1):]:
+        week = datetime.strptime(ts, _FILE_TS_FMT).isocalendar()[:2]
+        if week not in seen_weeks and len(seen_weeks) < max(KEEP_WEEKLY, 0):
+            seen_weeks.add(week)
+            keep.add(name)
+
+    deleted = 0
+    for _, name in entries:
+        if name in keep:
+            continue
+        try:
+            os.remove(os.path.join(BACKUP_DIR, name))
+            deleted += 1
+            logger.info("backup: pruned %s", name)
+        except OSError:
+            logger.warning("backup: could not prune %s", name, exc_info=True)
+    return len(keep), deleted
+
+
+# ── Redis status (fail-soft, mirrors system/version.py pattern) ───────────────
+
+def _record_status(fields: dict) -> None:
+    try:
+        import redis
+
+        client = redis.Redis(
+            host=os.getenv("REDIS_HOST", "redis"),
+            port=int(os.getenv("REDIS_PORT", "6379")),
+            db=int(os.getenv("REDIS_DB", "0")),
+            socket_timeout=2,
+            decode_responses=True,
+        )
+        client.hset(STATUS_KEY, mapping=fields)
+    except Exception:
+        logger.warning("could not record backup status in Redis", exc_info=True)
+
+
+def get_last_backup_status() -> dict | None:
+    """Last backup outcome (for the future Settings/API surface)."""
+    try:
+        import redis
+
+        client = redis.Redis(
+            host=os.getenv("REDIS_HOST", "redis"),
+            port=int(os.getenv("REDIS_PORT", "6379")),
+            db=int(os.getenv("REDIS_DB", "0")),
+            socket_timeout=2,
+            decode_responses=True,
+        )
+        data = client.hgetall(STATUS_KEY)
+        return data or None
+    except Exception:
+        return None
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+def run_mysql_backup() -> dict:
+    """Dump the database; returns a result dict, never raises."""
+    started = time.monotonic()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+
+    ts = datetime.now(timezone.utc).strftime(_FILE_TS_FMT)
+    final_path = os.path.join(BACKUP_DIR, f"{FILE_PREFIX}{ts}.sql.gz")
+    temp_path = final_path + ".part"
+    cnx = None
+    try:
+        cnx = _connect()
+        cursor = cnx.cursor()
+        cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        cursor.close()
+
+        with gzip.open(temp_path, "wt", encoding="utf-8", newline="\n") as out:
+            out.write(_HEADER.format(ts=ts))
+            total_rows = _dump_database(cnx, out)
+            out.write(_FOOTER)
+
+        # End the snapshot before the (potentially slow) verification pass.
+        cursor = cnx.cursor()
+        cursor.execute("ROLLBACK")
+        cursor.close()
+
+        raw_bytes = _verify_gzip(temp_path)
+        os.replace(temp_path, final_path)  # atomic: only valid dumps get real names
+        cnx.close()
+        cnx = None
+
+        kept, pruned = _rotate_backups()
+        duration = round(time.monotonic() - started, 2)
+        result = {
+            "ok": True,
+            "file": final_path,
+            "size_bytes": os.path.getsize(final_path),
+            "rows": total_rows,
+            "duration_s": duration,
+            "retention_kept": kept,
+            "retention_pruned": pruned,
+        }
+        logger.info(
+            "backup: done %s (%.1f KB, %d rows, %.2fs)",
+            final_path, result["size_bytes"] / 1024, total_rows, duration,
+        )
+        _record_status({
+            "ok": "1", "ts": started_at, "file": final_path,
+            "size_bytes": str(result["size_bytes"]),
+            "duration_s": str(duration), "error": "",
+        })
+        return result
+    except Exception as exc:
+        logger.error("backup FAILED: %s", exc, exc_info=True)
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        _record_status({
+            "ok": "0", "ts": started_at, "file": final_path,
+            "size_bytes": "0", "duration_s": str(round(time.monotonic() - started, 2)),
+            "error": str(exc)[:500],
+        })
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if cnx is not None:
+            try:
+                cnx.close()
+            except Exception:
+                pass

@@ -108,6 +108,7 @@ services:
     volumes:
       - ./backend:/code
       - hf_cache:/home/appuser/.cache/huggingface
+      - backup_data:/backups
     deploy:
       resources:
         limits:
@@ -133,3 +134,4 @@ volumes:
   qdrant_data:
   redis_data:
   hf_cache:
+  backup_data:
