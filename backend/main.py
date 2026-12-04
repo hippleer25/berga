@@ -609,6 +609,21 @@ def unsave(item_id: str, user=Depends(get_current_user)):
     return result
 
 
+_SOURCE_PRIORITY = {"manual": 0, "ai": 1, "regex": 2, "feed": 3, "folder": 4, "inherited": 5}
+
+
+def _tag_origin(child_names: dict[int, str], parent_of: dict[int, int | None], tag_id: int, direct_ids: set[int]) -> dict | None:
+    """For an inherited row: which child tag provides the membership."""
+    for d in direct_ids:
+        chain = d
+        while chain is not None:
+            parent = parent_of.get(chain)
+            if parent == tag_id:
+                return {"tag_id": d, "name": child_names.get(d, "")}
+            chain = parent
+    return None
+
+
 def _enrich_with_tags(items: list[dict], user_id: int) -> list[dict]:
     if not items:
         return items
@@ -616,6 +631,7 @@ def _enrich_with_tags(items: list[dict], user_id: int) -> list[dict]:
     if not item_ids:
         return items
     from database.init_db import get_db
+    from intelligence.tag_hierarchy import load_tag_tree
     with get_db() as conn:
         cursor = conn.cursor(dictionary=True)
         try:
@@ -629,20 +645,38 @@ def _enrich_with_tags(items: list[dict], user_id: int) -> list[dict]:
                 [user_id] + item_ids,
             )
             rows = cursor.fetchall()
+            parent_of = load_tag_tree(conn, user_id)
         finally:
             cursor.close()
-    tag_map: dict[str, list[dict]] = {}
+    tag_names = {row["tag_id"]: row["name"] for row in rows}
+    tag_map: dict[str, dict[int, list[dict]]] = {}
     for row in rows:
         iid = row["item_id"]
-        tag_map.setdefault(iid, []).append({
-            "tag_id": row["tag_id"],
-            "name": row["name"],
-            "color": row["color"],
-            "source": row["source"],
-        })
+        tag_map.setdefault(iid, {}).setdefault(row["tag_id"], []).append(row)
     for item in items:
         iid = item.get("item_id", "")
-        item["tags"] = tag_map.get(iid, [])
+        entries: list[dict] = []
+        grouped = tag_map.get(iid, {})
+        direct_ids = {
+            r["tag_id"]
+            for tag_rows in grouped.values()
+            for r in tag_rows if r["source"] != "inherited"
+        }
+        for tag_id, tag_rows in grouped.items():
+            # One chip per tag: manual wins over auto rows; inherited rows only
+            # exist without direct rows (they carry a `via` origin hint).
+            best = min(tag_rows, key=lambda r: _SOURCE_PRIORITY.get(r["source"], 99))
+            entry = {
+                "tag_id": best["tag_id"],
+                "name": best["name"],
+                "color": best["color"],
+                "source": best["source"],
+            }
+            if best["source"] == "inherited":
+                entry["via"] = _tag_origin(tag_names, parent_of, tag_id, direct_ids)
+            entries.append(entry)
+        entries.sort(key=lambda e: e["name"].lower())
+        item["tags"] = entries
     return items
 
 
@@ -650,12 +684,19 @@ def _item_ids_for_tag(user_id: int, tag_id: int) -> set[str] | None:
     if tag_id is None:
         return None
     from database.init_db import get_db
+    from intelligence.tag_hierarchy import load_tag_tree, descendants_of
     with get_db() as conn:
         cursor = conn.cursor()
         try:
+            # Hierarchy: filtering by a tag includes everything inherited from
+            # its child tags (any depth).
+            parent_of = load_tag_tree(conn, user_id)
+            tag_ids = list(descendants_of(parent_of, tag_id) | {tag_id})
+            fmt = ",".join(["%s"] * len(tag_ids))
             cursor.execute(
-                "SELECT item_id FROM article_tags WHERE user_id = %s AND tag_id = %s",
-                (user_id, tag_id),
+                f"SELECT item_id FROM article_tags "
+                f"WHERE user_id = %s AND tag_id IN ({fmt})",
+                [user_id] + tag_ids,
             )
             return {str(row[0]) for row in cursor.fetchall()}
         finally:
@@ -1188,8 +1229,9 @@ def api_remove_publisher_boost(body: RemovePublisherBoostRequest, user: dict = D
 # ── Smart Tags ────────────────────────────────────────────────────────────────
 
 class TagCreate(BaseModel):
-    name: str
+    name: str = ""
     color: str | None = None
+    parent_tag_id: int | None = None
     feed_scope: list[str] | None = None
     folder_scope: list[str] | None = None
     regex_pattern: str | None = None
@@ -1205,6 +1247,7 @@ class TagCreate(BaseModel):
 class TagUpdate(BaseModel):
     name: str | None = None
     color: str | None = None
+    parent_tag_id: int | None = None
     feed_scope: list[str] | None = None
     folder_scope: list[str] | None = None
     regex_pattern: str | None = None
@@ -1227,6 +1270,30 @@ class BulkTagRequest(BaseModel):
     item_ids: list[str]
 
 
+def _validate_tag_parent(conn, user_id: int, tag_id: int | None, parent_tag_id: int | None) -> None:
+    """Parent must exist, belong to the user, and not create a cycle."""
+    if parent_tag_id is None:
+        return  # clearing the parent is always allowed
+    from intelligence.tag_hierarchy import load_tag_tree, would_create_cycle
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id FROM smart_tags WHERE id = %s AND user_id = %s",
+            (parent_tag_id, user_id),
+        )
+        if not cursor.fetchone():
+            raise HTTPException(status_code=400, detail="Parent tag not found")
+        if tag_id is not None:
+            parent_of = load_tag_tree(conn, user_id)
+            if would_create_cycle(parent_of, tag_id, parent_tag_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Parent tag cannot be a descendant of the tag",
+                )
+    finally:
+        cursor.close()
+
+
 @app.get("/api/tags")
 def list_tags(user: dict = Depends(get_current_user)):
     from database.init_db import get_db
@@ -1234,16 +1301,49 @@ def list_tags(user: dict = Depends(get_current_user)):
         cursor = conn.cursor(dictionary=True)
         try:
             cursor.execute(
-                "SELECT id, name, color, feed_scope, folder_scope, "
-                "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
-                "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
-                "enabled_layers, centroid_manual_count, created_at, updated_at "
-                "FROM smart_tags WHERE user_id = %s ORDER BY name",
+                "SELECT st.id, st.name, st.color, st.parent_tag_id, "
+                "p.name AS parent_name, "
+                "st.feed_scope, st.folder_scope, "
+                "st.regex_pattern, st.regex_flags, st.ai_include_terms, st.ai_exclude_terms, "
+                "st.ai_threshold, st.ai_negate_threshold, st.ai_reinforcement_enabled, "
+                "st.enabled_layers, st.centroid_manual_count, st.created_at, st.updated_at "
+                "FROM smart_tags st "
+                "LEFT JOIN smart_tags p ON p.id = st.parent_tag_id "
+                "WHERE st.user_id = %s ORDER BY st.name",
                 (user["id"],),
             )
-            return {"tags": cursor.fetchall()}
+            tags = cursor.fetchall()
+            cursor.execute(
+                "SELECT tag_id, COUNT(DISTINCT item_id) AS n "
+                "FROM article_tags WHERE user_id = %s GROUP BY tag_id",
+                (user["id"],),
+            )
+            counts = {r["tag_id"]: r["n"] for r in cursor.fetchall()}
+            for t in tags:
+                t["article_count"] = counts.get(t["id"], 0)
+            return {"tags": tags}
         finally:
             cursor.close()
+
+
+def _generate_unique_tag_name(cursor, user_id: int, exclude_tag_id: int | None = None) -> str:
+    """Fallback display name for tags created/renamed without a name.
+
+    Names must stay unique per user (uq_user_tag_name), so empty or
+    clashing names get "New tag", "New tag 2", …
+    """
+    cursor.execute(
+        "SELECT id, name FROM smart_tags WHERE user_id = %s",
+        (user_id,),
+    )
+    taken = {r[1] for r in cursor.fetchall() if r[0] != exclude_tag_id}
+    base = "New tag"
+    if base not in taken:
+        return base
+    i = 2
+    while f"{base} {i}" in taken:
+        i += 1
+    return f"{base} {i}"
 
 
 @app.post("/api/tags")
@@ -1258,14 +1358,17 @@ def create_tag(body: TagCreate, user: dict = Depends(get_current_user)):
         cursor = conn.cursor(dictionary=True)
         try:
             import json
+            if body.parent_tag_id is not None:
+                _validate_tag_parent(conn, user["id"], None, body.parent_tag_id)
+            name = (body.name or "").strip() or _generate_unique_tag_name(cursor, user["id"])
             cursor.execute(
                 "INSERT INTO smart_tags "
-                "(user_id, name, color, feed_scope, folder_scope, "
+                "(user_id, name, color, parent_tag_id, feed_scope, folder_scope, "
                 "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
                 "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, enabled_layers) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
-                    user["id"], body.name, body.color,
+                    user["id"], name, body.color, body.parent_tag_id,
                     json.dumps(body.feed_scope) if body.feed_scope else None,
                     json.dumps(body.folder_scope) if body.folder_scope else None,
                     body.regex_pattern, body.regex_flags,
@@ -1279,7 +1382,7 @@ def create_tag(body: TagCreate, user: dict = Depends(get_current_user)):
             conn.commit()
             tag_id = cursor.lastrowid
             cursor.execute(
-                "SELECT id, name, color, feed_scope, folder_scope, "
+                "SELECT id, name, color, parent_tag_id, feed_scope, folder_scope, "
                 "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
                 "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
                 "enabled_layers, centroid_manual_count, created_at, updated_at "
@@ -1296,7 +1399,7 @@ def create_tag(body: TagCreate, user: dict = Depends(get_current_user)):
 
 
 @app.put("/api/tags/{tag_id}")
-def update_tag(tag_id: int, body: TagUpdate, user: dict = Depends(get_current_user)):
+async def update_tag(tag_id: int, body: TagUpdate, request: Request, user: dict = Depends(get_current_user)):
     from database.init_db import get_db
     from database.qdrant_utils import delete_tag_phrase
     if body.regex_pattern:
@@ -1304,79 +1407,87 @@ def update_tag(tag_id: int, body: TagUpdate, user: dict = Depends(get_current_us
         if not valid:
             raise HTTPException(status_code=400, detail=f"Invalid regex: {err}")
 
-        updates = []
-        params = []
-        import json
-        reset_centroid = False
-        for field, value in body.model_dump(exclude_unset=True).items():
-            if field == "enabled_layers" and isinstance(value, list):
-                updates.append("enabled_layers = %s")
-                params.append(",".join(value))
-            elif field in ("feed_scope", "folder_scope", "ai_include_terms", "ai_exclude_terms") and isinstance(value, list):
-                updates.append(f"{field} = %s")
-                params.append(json.dumps(value))
-                if field in ("ai_include_terms", "ai_exclude_terms"):
-                    reset_centroid = True
-            elif field == "ai_reinforcement_enabled":
-                updates.append("ai_reinforcement_enabled = %s")
-                params.append(1 if value else 0)
-            else:
-                updates.append(f"{field} = %s")
-                params.append(value)
+    updates = []
+    params = []
+    import json
+    reset_centroid = False
+    parent_changed = False
+    for field, value in body.model_dump(exclude_unset=True).items():
+        if field == "enabled_layers" and isinstance(value, list):
+            updates.append("enabled_layers = %s")
+            params.append(",".join(value))
+        elif field in ("feed_scope", "folder_scope", "ai_include_terms", "ai_exclude_terms") and isinstance(value, list):
+            updates.append(f"{field} = %s")
+            params.append(json.dumps(value))
+            if field in ("ai_include_terms", "ai_exclude_terms"):
+                reset_centroid = True
+        elif field == "ai_reinforcement_enabled":
+            updates.append("ai_reinforcement_enabled = %s")
+            params.append(1 if value else 0)
+        elif field == "parent_tag_id":
+            with get_db() as conn:
+                _validate_tag_parent(conn, user["id"], tag_id, value)
+            updates.append("parent_tag_id = %s")
+            params.append(value)
+            parent_changed = True
+        elif field == "name":
+            name = (value or "").strip()
+            if not name:
+                with get_db() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        name = _generate_unique_tag_name(cursor, user["id"], exclude_tag_id=tag_id)
+                    finally:
+                        cursor.close()
+            updates.append("name = %s")
+            params.append(name)
+        else:
+            updates.append(f"{field} = %s")
+            params.append(value)
 
-        if not updates:
-            raise HTTPException(status_code=400, detail="No fields to update")
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
 
-        if reset_centroid:
-            updates.append("centroid_vector = NULL")
-            updates.append("centroid_manual_count = 0")
+    if reset_centroid:
+        updates.append("centroid_vector = NULL")
+        updates.append("centroid_manual_count = 0")
 
-        params.append(user["id"])
-        params.append(tag_id)
+    params.append(user["id"])
+    params.append(tag_id)
 
-        with get_db() as conn:
-            cursor = conn.cursor(dictionary=True)
+    with get_db() as conn:
+        cursor = conn.cursor(dictionary=True)
+        try:
             try:
                 cursor.execute(
                     f"UPDATE smart_tags SET {', '.join(updates)} "
                     f"WHERE user_id = %s AND id = %s", params,
                 )
-                if cursor.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="Tag not found")
-                conn.commit()
-                if reset_centroid:
-                    try:
-                        delete_tag_phrase(tag_id)
-                    except Exception:
-                        pass
-                cursor.execute(
-                    "SELECT id, name, color, feed_scope, folder_scope, "
-                    "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
-                    "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
-                    "enabled_layers, centroid_manual_count, created_at, updated_at "
-                    "FROM smart_tags WHERE id = %s", (tag_id,),
-                )
-                return {"status": "success", "tag": cursor.fetchone()}
-            finally:
-                cursor.close()
-
-
-@app.delete("/api/tags/{tag_id}")
-def delete_tag(tag_id: int, user: dict = Depends(get_current_user)):
-    from database.init_db import get_db
-    from database.qdrant_utils import delete_tag_phrase
-    with get_db() as conn:
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                "DELETE FROM smart_tags WHERE user_id = %s AND id = %s",
-                (user["id"], tag_id),
-            )
+            except Exception as e:
+                if "Duplicate entry" in str(e):
+                    raise HTTPException(status_code=409, detail="Tag name already exists")
+                raise
             if cursor.rowcount == 0:
                 raise HTTPException(status_code=404, detail="Tag not found")
             conn.commit()
-            delete_tag_phrase(tag_id)
-            return {"status": "success", "deleted": tag_id}
+            if reset_centroid:
+                try:
+                    delete_tag_phrase(tag_id)
+                except Exception:
+                    pass
+            if parent_changed and request.app.state.arq:
+                try:
+                    await request.app.state.arq.enqueue_job("refresh_auto_tags")
+                except Exception:
+                    pass
+            cursor.execute(
+                "SELECT id, name, color, parent_tag_id, feed_scope, folder_scope, "
+                "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
+                "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
+                "enabled_layers, centroid_manual_count, created_at, updated_at "
+                "FROM smart_tags WHERE id = %s", (tag_id,),
+            )
+            return {"status": "success", "tag": cursor.fetchone()}
         finally:
             cursor.close()
 
@@ -1399,6 +1510,8 @@ def assign_manual_tag(body: ManualTagRequest, user: dict = Depends(get_current_u
                 (user["id"], body.item_id, body.tag_id),
             )
             conn.commit()
+            from intelligence.tag_hierarchy import sync_item_inheritance
+            sync_item_inheritance(user["id"], [body.item_id])
             return {"status": "success"}
         finally:
             cursor.close()
@@ -1416,6 +1529,8 @@ def unassign_manual_tag(body: ManualTagRequest, user: dict = Depends(get_current
                 (user["id"], body.item_id, body.tag_id),
             )
             conn.commit()
+            from intelligence.tag_hierarchy import sync_item_inheritance
+            sync_item_inheritance(user["id"], [body.item_id])
             return {"status": "success", "removed": cursor.rowcount}
         finally:
             cursor.close()
@@ -1440,7 +1555,29 @@ def assign_bulk_tags(body: BulkTagRequest, user: dict = Depends(get_current_user
                 rows,
             )
             conn.commit()
+            from intelligence.tag_hierarchy import sync_item_inheritance
+            sync_item_inheritance(user["id"], body.item_ids)
             return {"status": "success", "assigned": cursor.rowcount}
+        finally:
+            cursor.close()
+
+
+@app.delete("/api/tags/{tag_id}")
+def delete_tag(tag_id: int, user: dict = Depends(get_current_user)):
+    from database.init_db import get_db
+    from database.qdrant_utils import delete_tag_phrase
+    with get_db() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "DELETE FROM smart_tags WHERE user_id = %s AND id = %s",
+                (user["id"], tag_id),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Tag not found")
+            conn.commit()
+            delete_tag_phrase(tag_id)
+            return {"status": "success", "deleted": tag_id}
         finally:
             cursor.close()
 
@@ -1448,6 +1585,7 @@ def assign_bulk_tags(body: BulkTagRequest, user: dict = Depends(get_current_user
 @app.get("/api/tags/article/{item_id}")
 def article_tags(item_id: str, user: dict = Depends(get_current_user)):
     from database.init_db import get_db
+    from intelligence.tag_hierarchy import load_tag_tree
     with get_db() as conn:
         cursor = conn.cursor(dictionary=True)
         try:
@@ -1459,7 +1597,23 @@ def article_tags(item_id: str, user: dict = Depends(get_current_user)):
                 "ORDER BY st.name",
                 (user["id"], item_id),
             )
-            return {"tags": cursor.fetchall()}
+            rows = cursor.fetchall()
+            parent_of = load_tag_tree(conn, user["id"])
+            grouped: dict[int, list[dict]] = {}
+            for row in rows:
+                grouped.setdefault(row["tag_id"], []).append(row)
+            direct_ids = {
+                r["tag_id"] for trs in grouped.values() for r in trs
+                if r["source"] != "inherited"
+            }
+            tag_names = {row["tag_id"]: row["name"] for row in rows}
+            tags = []
+            for tag_rows in grouped.values():
+                best = min(tag_rows, key=lambda r: _SOURCE_PRIORITY.get(r["source"], 99))
+                if best["source"] == "inherited":
+                    best["via"] = _tag_origin(tag_names, parent_of, best["tag_id"], direct_ids)
+                tags.append(best)
+            return {"tags": tags}
         finally:
             cursor.close()
 

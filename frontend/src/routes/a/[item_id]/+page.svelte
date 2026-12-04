@@ -16,6 +16,7 @@ import { hexToRgba } from '$lib/utils/color';
 import { findMatches, scrollRangeIntoView } from '$lib/utils/findInText';
 import ScreenShell from '$lib/components/ScreenShell.svelte';
 import { closeScreen } from '$lib/utils/screenStack';
+import { orderTagsHierarchically } from '$lib/utils/tagTree';
 import { pendingMotaPosts } from '$lib/stores/swipe';
 
 type ItemMeta = {
@@ -138,11 +139,13 @@ type Highlight = {
         });
     }
 
-type ArticleTag = { tag_id: number; name: string; color?: string; source: string };
-type UserTag = { id: number; name: string; color?: string };
+type ArticleTag = { tag_id: number; name: string; color?: string; source: string; via?: { tag_id: number; name: string } | null };
+type UserTag = { id: number; name: string; color?: string; parent_tag_id?: number | null };
 
 let articleTags = $state<ArticleTag[]>([]);
 let userTags = $state<UserTag[]>([]);
+// Hierarchy-aware ordering for the tag picker dropdown.
+const tagPickerItems = $derived(orderTagsHierarchically(userTags.filter(ut => !articleTags.some(at => at.tag_id === ut.id))));
 let tagDropdownOpen = $state(false);
 let tagAssignLoading = $state(false);
 
@@ -352,8 +355,11 @@ async function assignTag(tagId: number) {
 if (res.ok) {
 				clearFeedCache();
 				const ut = userTags.find(t => t.id === tagId);
-			if (ut && !articleTags.some(t => t.tag_id === tagId)) {
-				articleTags = [...articleTags, { tag_id: ut.id, name: ut.name, color: ut.color, source: 'manual' }];
+			if (ut && articleTags.some(t => t.tag_id === tagId)) {
+				// Replace an existing inherited/auto entry with the manual one.
+				articleTags = articleTags.map(t => t.tag_id === tagId ? { ...t, source: 'manual' as const, via: null } : t);
+			} else if (ut) {
+				articleTags = [...articleTags, { tag_id: ut.id, name: ut.name, color: ut.color, source: 'manual' as const }];
 			}
 			tagDropdownOpen = false;
 		}
@@ -1155,9 +1161,11 @@ const res = await apiFetch(`/api/feed/${loadedItemId}/${type}`, {
 						{#if userTags.filter(ut => !articleTags.some(at => at.tag_id === ut.id)).length === 0}
 							<p class="tag-dropdown-empty">{$t('article.allTagsAssigned')}</p>
 						{:else}
-							{#each userTags.filter(ut => !articleTags.some(at => at.tag_id === ut.id)) as ut (ut.id)}
+							{#each tagPickerItems as node (node.tag.id)}
+								{@const ut = node.tag}
 								<button
 									class="tag-dropdown-item"
+									style="padding-left: {10 + node.depth * 14}px"
 									onclick={() => assignTag(ut.id)}
 									disabled={tagAssignLoading}
 								>
@@ -1371,9 +1379,12 @@ const res = await apiFetch(`/api/feed/${loadedItemId}/${type}`, {
 		{#if articleTags.length > 0}
 		<div class="article-tag-chips">
 			{#each articleTags as at (at.tag_id)}
-				<span class="article-tag-chip" style="--chip-color: {at.color || '#3b82f6'}">
+				<span class="article-tag-chip" class:article-tag-chip--inherited={at.source === 'inherited'} style="--chip-color: {at.color || '#3b82f6'}">
 					{at.name}
 					<span class="chip-source">{$t(`tags.source_${at.source}`)}</span>
+					{#if at.source === 'inherited' && at.via}
+						<span class="chip-source">{$t('tags.viaTag', { values: { name: at.via.name } })}</span>
+					{/if}
 					{#if at.source === 'manual'}
 						<button
 							class="chip-remove"
@@ -1895,6 +1906,11 @@ const res = await apiFetch(`/api/feed/${loadedItemId}/${type}`, {
 	font-weight: 500;
 	opacity: .7;
 	text-transform: lowercase;
+}
+.article-tag-chip--inherited {
+	border: 1px dotted color-mix(in oklch, var(--chip-color) 45%, transparent);
+	opacity: 0.8;
+	font-weight: 500;
 }
 .chip-remove {
 	display: inline-flex;

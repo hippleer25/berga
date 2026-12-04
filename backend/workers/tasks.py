@@ -805,14 +805,30 @@ def _evaluate_tags_list(tags: list[dict], client, BATCH_SIZE: int = 256) -> dict
                 )
 
             # ── Centroid refinement from manual tags ──────────
+            # Manual tags on this tag AND on all its descendants feed the
+            # centroid (a child tag's scope belongs to the parent's group).
+            # Only 'manual' rows ever feed it — AI/inherited rows never do,
+            # so auto-classified posts cannot self-reinforce the algorithm.
             with get_db() as conn:
                 cursor = conn.cursor()
                 try:
-                    cursor.execute(
-                        "SELECT item_id FROM article_tags "
-                        "WHERE user_id = %s AND tag_id = %s AND source = 'manual'",
-                        (user_id, tag_id),
-                    )
+                    from intelligence.tag_hierarchy import load_tag_tree, descendants_of
+                    parent_of = load_tag_tree(conn, user_id)
+                    scope_tag_ids = descendants_of(parent_of, tag_id) | {tag_id}
+                    if len(scope_tag_ids) == 1:
+                        cursor.execute(
+                            "SELECT item_id FROM article_tags "
+                            "WHERE user_id = %s AND tag_id = %s AND source = 'manual'",
+                            (user_id, tag_id),
+                        )
+                    else:
+                        fmt_ids = ",".join(["%s"] * len(scope_tag_ids))
+                        cursor.execute(
+                            f"SELECT item_id FROM article_tags "
+                            f"WHERE user_id = %s AND tag_id IN ({fmt_ids}) "
+                            f"AND source = 'manual'",
+                            [user_id] + list(scope_tag_ids),
+                        )
                     manual_ids = [str(row[0]) for row in cursor.fetchall()]
                 finally:
                     cursor.close()
@@ -858,14 +874,27 @@ def _evaluate_tags_list(tags: list[dict], client, BATCH_SIZE: int = 256) -> dict
                         tag_id, alpha, len(manual_vecs), n_manual,
                     )
 
+    # ── Inheritance materialisation (tag hierarchy) ──────────────
+    # After every tag of the user has been re-evaluated, recompute the
+    # upward-inherited rows: posts of child tags appear under their
+    # ancestors with source='inherited'.
+    inherited_count = 0
+    from intelligence.tag_hierarchy import rebuild_user_inheritance
+    for uid in seen_users:
+        try:
+            inherited_count += rebuild_user_inheritance(uid)
+        except Exception:
+            logger.exception("Inheritance rebuild failed for user %d", uid)
+
     logger.info(
-        "Tag evaluation complete: %d auto-deleted, %d assignments",
-        del_count, total_assignments,
+        "Tag evaluation complete: %d auto-deleted, %d assignments, %d inherited",
+        del_count, total_assignments, inherited_count,
     )
     return {
         "tags_evaluated": len(tags),
         "auto_deleted": del_count,
         "total_assignments": total_assignments,
+        "inherited_assignments": inherited_count,
     }
 
 

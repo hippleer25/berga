@@ -36,19 +36,24 @@
         } catch (e) {}
 
         try {
-          // Theme saved by user in settings
-          const savedTheme = localStorage.getItem('preferred-theme');
+          // Theme: 'system' (or unset) follows prefers-color-scheme; when the
+          // preference is not detectable, falls back to light. A pinned value
+          // (e.g. from custom-CSS theme detection) wins.
+          var savedTheme = localStorage.getItem('preferred-theme');
 
-          if (savedTheme) {
+          if (savedTheme && savedTheme !== 'system') {
             document.documentElement.setAttribute('data-theme', savedTheme);
           } else {
-            // Fallback: detects system preference
-            const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-            document.documentElement.setAttribute('data-theme', prefersDark ? 'berga' : 'berga-black');
+            var prefersDark = window.matchMedia
+              && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            document.documentElement.setAttribute(
+              'data-theme',
+              prefersDark ? 'berga' : 'berga-black'
+            );
           }
         } catch (e) {
           // On error (e.g.: localStorage blocked), uses default light theme
-          document.documentElement.setAttribute('data-theme', 'berga');
+          document.documentElement.setAttribute('data-theme', 'berga-black');
         }
 
         try {
@@ -63,7 +68,7 @@
         }
 
         try {
-          var NAV_BG_VALUES = ['default', 'white', 'berga-white', 'berga-gray', 'dark'];
+          var NAV_BG_VALUES = ['default', 'white', 'berga-white', 'berga-gray', 'dark', 'amoled'];
           var savedNavBg = localStorage.getItem('ui-nav-bg');
           if (savedNavBg === 'berga-white') {
             // Pre-rename 'berga-white' (#f8f7f3) → 'berga-gray'
@@ -72,10 +77,10 @@
           }
           document.documentElement.setAttribute(
             'data-nav-bg',
-            savedNavBg && NAV_BG_VALUES.indexOf(savedNavBg) !== -1 ? savedNavBg : 'berga-gray'
+            savedNavBg && NAV_BG_VALUES.indexOf(savedNavBg) !== -1 ? savedNavBg : 'default'
           );
         } catch (e) {
-          document.documentElement.setAttribute('data-nav-bg', 'berga-gray');
+          document.documentElement.setAttribute('data-nav-bg', 'default');
         }
 
         try {

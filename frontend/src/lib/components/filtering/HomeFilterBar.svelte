@@ -12,6 +12,7 @@
 	import { activeTabId, type TabId } from '$lib/config/tabs';
 	import { stackedScreenOpen } from '$lib/stores/swipe';
 	import { getDropdownStyle, containPickerScroll } from '$lib/utils/pickerUtils';
+	import { orderTagsHierarchically } from '$lib/utils/tagTree';
 
 	interface Props {
 		/** 'page' = in-tab (HomeTab) rendering, 'bar' = inside the top bar
@@ -323,16 +324,18 @@
 						<span class="picker-item-text">{$t('hometab.createTag')}</span>
 					</button>
 				{:else}
-					{#each $homeTags as tg (tg.id)}
+					{#each orderTagsHierarchically($homeTags) as node (node.tag.id)}
+						{@const tg = node.tag}
 						<button
 							class="picker-item"
+							style="padding-left: {12 + node.depth * 16}px"
 							class:picker-selected={$homeFilters.selectedTagId === tg.id}
 							role="option"
 							aria-selected={$homeFilters.selectedTagId === tg.id}
 							onclick={() => selectHomeTag(tg.id, tg.name)}
 						>
 							<span class="picker-tag-dot" style="background: {tg.color || '#3b82f6'}"></span>
-							<span class="picker-item-text">{tg.name}</span>
+							<span class="picker-item-text" class:picker-item-text--child={node.depth > 0}>{tg.name}</span>
 							{#if $homeFilters.selectedTagId === tg.id}<Check size={12} class="picker-check" />{/if}
 						</button>
 					{/each}
@@ -500,6 +503,7 @@
 	.picker-item-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.picker-favicon { width: 14px; height: 14px; border-radius: var(--ui-radius-xs); object-fit: contain; flex-shrink: 0; }
 	.picker-tag-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+.picker-item-text--child { font-weight: 400; opacity: 0.9; }
 	.picker-item--create { color: var(--color-accent); font-weight: 600; border-top: 1px solid var(--color-base-300); margin-top: 4px; border-radius: 0 0 var(--ui-radius-xs) var(--ui-radius-xs); }
 	.picker-item--create:hover { background: color-mix(in oklch, var(--color-accent) 10%, transparent); }
 	:global(.picker-check) { flex-shrink: 0; color: var(--color-accent); }

@@ -24,8 +24,20 @@
   let email = $state("");
   let showPassword = $state(false);
 
+  const USERNAME_MIN = 2;
+  const USERNAME_MAX = 50;
+  const PASSWORD_MIN = 6;
+
   let message = $state("");
   let loading = $state(false);
+  let touchedUsername = $state(false);
+  let touchedPassword = $state(false);
+
+  const usernameValid = $derived(
+    username.trim().length >= USERNAME_MIN && username.trim().length <= USERNAME_MAX
+  );
+  const passwordValid = $derived(password.length >= PASSWORD_MIN);
+  const formValid = $derived(usernameValid && passwordValid);
 
   let usernameRef: HTMLInputElement;
   let fullNameRef: HTMLInputElement;
@@ -57,6 +69,8 @@
     switch (data?.code) {
       case 'username_taken': return get(t)('signup.usernameTaken');
       case 'email_taken':    return get(t)('signup.emailTaken');
+      case 'invalid_username': return get(t)('signup.invalidUsername');
+      case 'invalid_password': return get(t)('signup.invalidPassword');
       case 'missing_fields': return get(t)('signup.missingFields');
       case 'server_error':   return get(t)('signup.serverError');
       default:               return get(t)('signup.errorSignup');
@@ -64,6 +78,9 @@
   }
 
   async function signup() {
+    touchedUsername = true;
+    touchedPassword = true;
+    if (!formValid || loading) return;
     loading = true;
     message = "";
 
@@ -146,11 +163,22 @@
                             type="text"
                             class="custom-input has-icon-left"
                             placeholder="{$t('signup.accountPlaceholder')}"
+                            maxlength={USERNAME_MAX}
                             bind:value={username}
                             bind:this={usernameRef}
+                            onblur={() => touchedUsername = true}
                             onkeydown={(e) => e.key === 'Enter' && focusNext(fullNameRef)}
                         />
                     </div>
+                    {#if touchedUsername && !usernameValid}
+                        <p class="field-hint invalid" role="alert">
+                            {$t('signup.invalidUsername')}
+                        </p>
+                    {:else}
+                        <p class="field-hint">
+                            {$t('signup.usernameHint')}
+                        </p>
+                    {/if}
                 </div>
 
                 <!-- Full Name -->
@@ -205,6 +233,7 @@
                             placeholder="{$t('signup.passwordPlaceholder')}"
                             bind:value={password}
                             bind:this={passwordRef}
+                            onblur={() => touchedPassword = true}
                             onkeydown={(e) => e.key === 'Enter' && !loading && signup()}
                         />
                         <button
@@ -223,6 +252,19 @@
                             </div>
                         </button>
                     </div>
+                    {#if touchedPassword && !passwordValid}
+                        <p class="field-hint invalid" role="alert">
+                            {$t('signup.invalidPassword')}
+                        </p>
+                    {:else if password.length > 0 && password.length < PASSWORD_MIN}
+                        <p class="field-hint invalid" role="alert">
+                            {$t('signup.passwordRemaining', { values: { count: PASSWORD_MIN - password.length } })}
+                        </p>
+                    {:else}
+                        <p class="field-hint">
+                            {$t('signup.passwordHint', { values: { count: PASSWORD_MIN } })}
+                        </p>
+                    {/if}
                 </div>
 
                 {#if message}
@@ -241,7 +283,7 @@
                     <button
                         class="action-btn primary"
                         onclick={signup}
-                        disabled={loading}
+                        disabled={loading || !formValid}
                     >
                         {#if loading}
                             <span class="spinner"></span>
@@ -409,6 +451,20 @@ font-family: var(--font-page-title);
     .eye-icon .hide {
         opacity: 0;
         transform: scale(0.6);
+    }
+
+    /* ── Field Hints ────────────────────────────────────────── */
+    .field-hint {
+        font-size: 12px;
+        line-height: 1.4;
+        margin: -2px 0 0;
+        padding-left: 2px;
+        color: var(--ui-text-subtle);
+        transition: color 180ms ease;
+    }
+
+    .field-hint.invalid {
+        color: var(--color-error);
     }
 
     /* ── Error Message ──────────────────────────────────────── */

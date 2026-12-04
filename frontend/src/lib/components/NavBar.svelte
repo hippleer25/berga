@@ -555,9 +555,10 @@
 			align-items: center;
 			gap: 2px;
 			margin-bottom: 6px;
-			/* sit on the same icon rail as the nav tabs (item margin + 3px border
-			   + item padding offset the tab icons deeper than this row's boxes) */
-			margin-left: 7px;
+			/* Ride the same icon rail as the nav tabs: their icons sit one
+			   border (3px) + item padding deeper than this row's boxes, so the
+			   offset tracks the user's sidebar-margin setting. */
+			margin-left: calc(var(--sidebar-item-margin, 0.625rem) - 3px);
 		}
 		.sidebar-quick-btn {
 			display: inline-flex;
@@ -593,7 +594,9 @@
 			justify-content: center;
 			position: fixed;
 			bottom: 54px;
-			left: 14px;
+			/* Keep the expand icon on the collapsed sidebar's icon rail
+			   (tracks the sidebar-margin setting like the quick-btn row). */
+			left: calc(var(--sidebar-item-margin, 0.625rem) + 4px);
 			z-index: 60;
 			width: 38px;
 			height: 38px;

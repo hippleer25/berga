@@ -17,6 +17,11 @@
   "instancePlaceholder": "z.B. bergamota.net.br",
   "usernameTaken": "Dieser Benutzername ist bereits vergeben",
   "emailTaken": "Diese E-Mail ist bereits registriert",
+  "invalidUsername": "Der Benutzername muss zwischen 2 und 50 Zeichen lang sein",
+  "invalidPassword": "Das Passwort muss mindestens 6 Zeichen lang sein",
+  "usernameHint": "Zwischen 2 und 50 Zeichen",
+  "passwordHint": "Mindestens {count} Zeichen",
+  "passwordRemaining": "{count, plural, one {Noch 1 Zeichen erforderlich} other {Noch {count} Zeichen erforderlich}}",
   "missingFields": "Fülle alle Pflichtfelder aus",
   "serverError": "Serverfehler. Versuche es gleich erneut."
 }

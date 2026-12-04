@@ -220,6 +220,44 @@ def _migrate_smart_tags(cursor) -> None:
     _add_column_if_missing(cursor, "smart_tags", "centroid_manual_count", "INT DEFAULT 0")
     _add_column_if_missing(cursor, "smart_tags", "ai_negate_threshold", "FLOAT DEFAULT NULL")
     _add_column_if_missing(cursor, "smart_tags", "ai_reinforcement_enabled", "TINYINT(1) DEFAULT 1")
+    # Tag hierarchy: parent_tag_id self-reference; deleting a parent orphans
+    # children (SET NULL → they become root tags, never cascading rows away).
+    _add_column_if_missing(
+        cursor, "smart_tags", "parent_tag_id", "BIGINT DEFAULT NULL"
+    )
+    if not _index_exists(cursor, "smart_tags", "idx_smart_tags_parent"):
+        try:
+            cursor.execute(
+                "ALTER TABLE smart_tags ADD INDEX idx_smart_tags_parent (parent_tag_id)"
+            )
+            logger.info("smart_tags: parent index added")
+        except MySQLError as exc:
+            logger.warning("smart_tags: could not add parent index: %s", exc)
+    try:
+        cursor.execute(
+            "ALTER TABLE smart_tags ADD CONSTRAINT fk_smart_tags_parent "
+            "FOREIGN KEY (parent_tag_id) REFERENCES smart_tags(id) ON DELETE SET NULL"
+        )
+        logger.info("smart_tags: parent FK added")
+    except MySQLError as exc:
+        if "Duplicate foreign key constraint name" not in str(exc):
+            logger.warning("smart_tags: could not add parent FK: %s", exc)
+    # article_tags.source: 'inherited' marks rows propagated up from child tags
+    # (pure cache — membership in the parent comes solely from descendants).
+    cursor.execute(
+        "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'article_tags' "
+        "AND COLUMN_NAME = 'source'"
+    )
+    row = cursor.fetchone()
+    col_type = row[0] if row else ""
+    if col_type and "inherited" not in col_type:
+        cursor.execute(
+            "ALTER TABLE article_tags MODIFY COLUMN source "
+            "ENUM('manual', 'feed', 'folder', 'regex', 'ai', 'inherited') "
+            "NOT NULL DEFAULT 'manual'"
+        )
+        logger.info("article_tags: source ENUM extended with 'inherited'")
 
 
 def _migrate_affinity_boosts(conn, cursor) -> None:
@@ -621,6 +659,7 @@ def init_db():
                     user_id INT NOT NULL,
                     name VARCHAR(255) NOT NULL,
                     color VARCHAR(7) DEFAULT NULL,
+                    parent_tag_id BIGINT DEFAULT NULL,
                     feed_scope JSON DEFAULT NULL,
                     folder_scope JSON DEFAULT NULL,
                     regex_pattern TEXT DEFAULT NULL,
@@ -633,8 +672,12 @@ def init_db():
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                         ON UPDATE CURRENT_TIMESTAMP,
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                    CONSTRAINT fk_smart_tags_parent
+                        FOREIGN KEY (parent_tag_id) REFERENCES smart_tags(id)
+                        ON DELETE SET NULL,
                     UNIQUE KEY uq_user_tag_name (user_id, name),
-                    INDEX idx_smart_tags_user (user_id)
+                    INDEX idx_smart_tags_user (user_id),
+                    INDEX idx_smart_tags_parent (parent_tag_id)
                 ) {_TABLE_OPTIONS}
                 """)
             cursor.execute(f"""
@@ -643,7 +686,7 @@ def init_db():
                 user_id INT NOT NULL,
                 item_id VARCHAR(64) NOT NULL,
                 tag_id BIGINT NOT NULL,
-                source ENUM('manual', 'feed', 'folder', 'regex', 'ai') NOT NULL DEFAULT 'manual',
+                source ENUM('manual', 'feed', 'folder', 'regex', 'ai', 'inherited') NOT NULL DEFAULT 'manual',
                 confidence FLOAT DEFAULT NULL,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,

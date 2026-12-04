@@ -837,8 +837,8 @@ export function applyNavBg(value: NavBg, persist = false) {
 }
 
 export function getSavedNavBg(): NavBg {
-	if (!browser) return 'berga-gray';
-	return migrateNavBg(localStorage.getItem(NAV_BG_KEY)) ?? 'berga-gray';
+	if (!browser) return 'default';
+	return migrateNavBg(localStorage.getItem(NAV_BG_KEY)) ?? 'default';
 }
 
 export const uiNavBg: Writable<NavBg> = writable(getSavedNavBg());
@@ -1093,8 +1093,8 @@ export function resetUiPrefs() {
 	applyWelcomeStyle('normal', true);
 	uiWelcomeSpace.set(WELCOME_SPACE_DEFAULT);
 	applyWelcomeSpace(WELCOME_SPACE_DEFAULT, true);
-	uiNavBg.set('berga-gray');
-	applyNavBg('berga-gray', true);
+	uiNavBg.set('default');
+	applyNavBg('default', true);
 	uiSettingsIconPlacement.set('navbar');
 	applySettingsIconPlacement('navbar', true);
 	uiSidebarCollapsed.set(false);

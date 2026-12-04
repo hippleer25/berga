@@ -79,6 +79,7 @@ export interface HomeTag {
 	id: number;
 	name: string;
 	color?: string;
+	parent_tag_id?: number | null;
 }
 
 export const homeSubs = writable<any[]>([]);

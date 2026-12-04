@@ -34,6 +34,7 @@ import { apiFetch } from '$lib/api';
  	clearSubsCache,
   } from '$lib/stores/feedCache';
   import { syncFeedItemTags, type TagRef } from '$lib/utils/syncFeedTags';
+  import { orderTagsHierarchically } from '$lib/utils/tagTree';
   import HomeFilterBar from '$lib/components/filtering/HomeFilterBar.svelte';
   import { uiTopBar } from '$lib/stores/uiPrefs';
   import {
@@ -880,14 +881,15 @@ if (res.ok) {
         <span class="picker-item-text">{$t('hometab.createTag')}</span>
         </button>
         {:else}
-        {#each $homeTags as tg (tg.id)}
+        {#each orderTagsHierarchically($homeTags) as node (node.tag.id)}
         <button
         class="picker-item"
-        onclick={() => bulkAssignTag(tg.id)}
+        style="padding-left: {12 + node.depth * 16}px"
+        onclick={() => bulkAssignTag(node.tag.id)}
         disabled={bulkTagLoading}
         >
-        <span class="picker-tag-dot" style="background: {tg.color || '#3b82f6'}"></span>
-        <span class="picker-item-text">{tg.name}</span>
+        <span class="picker-tag-dot" style="background: {node.tag.color || '#3b82f6'}"></span>
+        <span class="picker-item-text" class:picker-item-text--child={node.depth > 0}>{node.tag.name}</span>
         </button>
         {/each}
         <button class="picker-item picker-item--create" onclick={() => { bulkTagPickerOpen = false; goto('/settings/intelligence/tags'); }}>
@@ -1155,6 +1157,7 @@ font-family: var(--font-page-title);
     }
     .picker-item:hover { background: var(--color-base-200); }
 .picker-item-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-item-text--child { font-weight: 400; opacity: 0.9; }
 .picker-tag-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .picker-item--create { color: var(--color-accent); font-weight: 600; border-top: 1px solid var(--color-base-300); margin-top: 4px; border-radius: 0 0 var(--ui-radius-xs) var(--ui-radius-xs); }
 .picker-item--create:hover { background: color-mix(in oklch, var(--color-accent) 10%, transparent); }

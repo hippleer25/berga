@@ -396,7 +396,15 @@ export function applyFont(category: FontCategory, fontName: string, persist = fa
 }
 
 export function applyTheme(themeName: string, persist = false) {
-	document.documentElement.setAttribute('data-theme', themeName);
+	if (themeName === 'system') {
+		/* Follow the OS preference; not detectable → light. */
+		const prefersDark =
+			typeof window !== 'undefined' &&
+			!!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+		document.documentElement.setAttribute('data-theme', prefersDark ? 'berga' : 'berga-black');
+	} else {
+		document.documentElement.setAttribute('data-theme', themeName);
+	}
 	if (persist) localStorage.setItem('preferred-theme', themeName);
 	syncThemeColor();
 }
@@ -499,6 +507,16 @@ function numPref(key: string, def: number): number {
 export function initAppearance() {
 	const savedTheme = localStorage.getItem('preferred-theme');
 	if (savedTheme) applyTheme(savedTheme);
+
+	/* Live-follow the OS theme while the user hasn't pinned one. */
+	if (typeof window !== 'undefined' && window.matchMedia) {
+		window
+			.matchMedia('(prefers-color-scheme: dark)')
+			.addEventListener?.('change', () => {
+				const cur = localStorage.getItem('preferred-theme');
+				if (!cur || cur === 'system') applyTheme('system');
+			});
+	}
 
 	migrateOldFontPref();
 

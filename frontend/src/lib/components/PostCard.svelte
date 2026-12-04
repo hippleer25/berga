@@ -8,10 +8,11 @@ import { t, locale } from 'svelte-i18n';
 	import { clearFeedCache } from '$lib/stores/feedCache';
 	import { showCoverImages, coverImagePosition, embeddedCovers, embeddedCoverPosition, postcardDescLines, showRecommendationScore } from '$lib/stores/preferences';
 	import type { TagRef } from '$lib/utils/syncFeedTags';
+	import { orderTagsHierarchically } from '$lib/utils/tagTree';
 	import { sanitizeInlineHtml } from '$lib/utils/sanitize';
 
-type TagEntry = { tag_id: number; name: string; color?: string; source: string };
-type UserTag = { id: number; name: string; color?: string };
+type TagEntry = { tag_id: number; name: string; color?: string; source: string; via?: { tag_id: number; name: string } | null };
+type UserTag = { id: number; name: string; color?: string; parent_tag_id?: number | null };
 
 let {
     item,
@@ -253,6 +254,8 @@ $effect(() => {
 	untrack(() => { localTags = tags; });
 });
 let tagDropdownOpen = $state(false);
+// Hierarchy-aware ordering for the tag picker (parent tags before children).
+const orderedUserTags = $derived(orderTagsHierarchically(userTags));
 let tagAssignLoading = $state(false);
 
 function toggleTagDropdown(e: MouseEvent) {
@@ -275,14 +278,22 @@ async function assignTag(tagId: number, e: MouseEvent) {
         });
         if (res.ok) {
             clearFeedCache();
-            if (!localTags.some(lt => lt.tag_id === tagId)) {
-                const ut = (userTags as UserTag[]).find(u => u.id === tagId);
-                const entry = {
-                    tag_id: tagId,
-                    name: ut?.name ?? '',
-                    color: ut?.color,
-                    source: 'manual' as const
-                };
+            const ut = (userTags as UserTag[]).find(u => u.id === tagId);
+            const entry = {
+                tag_id: tagId,
+                name: ut?.name ?? '',
+                color: ut?.color,
+                source: 'manual' as const
+            };
+            const existing = localTags.find(lt => lt.tag_id === tagId);
+            if (existing && existing.source === 'manual') {
+                // Already manually tagged — nothing to change.
+            } else if (existing) {
+                // Upgrade inherited/auto entries in place (the server replaces
+                // the inherited row with the direct manual one).
+                localTags = localTags.map(lt => (lt.tag_id === tagId ? entry : lt));
+                onTagChange?.({ item_id: item.item_id, tag_id: tagId, action: 'assign', tag: entry });
+            } else {
                 localTags = [...localTags, entry];
                 onTagChange?.({ item_id: item.item_id, tag_id: tagId, action: 'assign', tag: entry });
             }
@@ -466,11 +477,14 @@ onMount(() => {
 {#each localTags as tag (tag.tag_id)}
 <button
 class="tag-chip"
-class:tag-chip--auto={tag.source && tag.source !== 'manual'}
+class:tag-chip--auto={tag.source && tag.source !== 'manual' && tag.source !== 'inherited'}
+class:tag-chip--inherited={tag.source === 'inherited'}
 style="--chip-color: {tag.color || '#3b82f6'}"
 onclick={() => onTagClick?.(tag)}
 disabled={!onTagClick}
-title={tag.source && tag.source !== 'manual' ? $t('postcard.autoTagTooltip') : undefined}
+title={tag.source === 'inherited'
+  ? `${$t('tags.viaTag', { values: { name: tag.via?.name ?? '' } })}`
+  : tag.source && tag.source !== 'manual' ? $t('postcard.autoTagTooltip') : undefined}
 >
 {tag.name}
 </button>
@@ -530,20 +544,23 @@ title={tag.source && tag.source !== 'manual' ? $t('postcard.autoTagTooltip') : u
 {#if userTags.length === 0}
 				<p class="tag-dropdown-empty">{$t('postcard.noTagsYet')}</p>
 			{:else}
-				{#each userTags as ut (ut.id)}
+				{#each orderedUserTags as node (node.tag.id)}
+					{@const ut = node.tag}
 					{@const assigned = localTags.find((t: TagRef) => t.tag_id === ut.id)}
 					{@const isAssigned = !!assigned}
-					{@const isAuto = isAssigned && !!assigned!.source && assigned!.source !== 'manual'}
+					{@const isAuto = isAssigned && !!assigned!.source && assigned!.source !== 'manual' && assigned!.source !== 'inherited'}
+					{@const isManual = isAssigned && assigned!.source === 'manual'}
 					<button
 						class="tag-dropdown-item"
 						class:tag-dropdown-item--assigned={isAssigned}
 						class:tag-dropdown-item--auto={isAuto}
-						onclick={(e) => isAssigned && !isAuto ? unassignTag(ut.id, e) : isAssigned ? null : assignTag(ut.id, e)}
+						style="padding-left: {10 + node.depth * 14}px"
+						onclick={(e) => isManual ? unassignTag(ut.id, e) : assignTag(ut.id, e)}
 						disabled={tagAssignLoading || isAuto}
 						title={isAuto ? $t('postcard.autoTagTooltip') : undefined}
 					>
 						<span class="tag-dot" style="background: {ut.color || '#3b82f6'}"></span>
-						<span class="tag-dropdown-item-text">{ut.name}</span>
+						<span class="tag-dropdown-item-text" class:tag-dropdown-item-text--child={node.depth > 0}>{ut.name}</span>
 						{#if isAuto}
 							<span class="tag-auto-badge" title={$t('postcard.autoTagTooltip')}>{$t('postcard.autoTag')}</span>
 						{:else if isAssigned}
@@ -830,6 +847,12 @@ font-family: var(--font-post-title);
 	border: 1px dashed color-mix(in oklch, var(--chip-color) 50%, transparent);
 	opacity: 0.85;
 }
+/* Inherited (via a child tag): dotted border, one step quieter than auto. */
+.tag-chip--inherited {
+	border: 1px dotted color-mix(in oklch, var(--chip-color) 45%, transparent);
+	opacity: 0.75;
+	font-weight: 500;
+}
 
     /* ── Actions ─────────────────────────────────────────────── */
     .actions-row {
@@ -956,6 +979,7 @@ font-family: var(--font-post-title);
 .tag-dropdown-item--auto { opacity: 0.7; cursor: not-allowed; }
 .tag-dropdown-item--auto:hover { background: transparent; }
 .tag-dropdown-item-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-dropdown-item-text--child { font-weight: 400; opacity: 0.9; }
 .tag-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .tag-dropdown-item :global(.tag-check) { flex-shrink: 0; color: var(--color-accent); }
 .tag-auto-badge {
