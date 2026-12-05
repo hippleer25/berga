@@ -28,17 +28,6 @@ def load_tag_tree(conn, user_id: int) -> dict[int, int | None]:
         cursor.close()
 
 
-def load_tag_tree_all(conn) -> dict[int, int | None]:
-    """Map of tag_id → parent_tag_id for every tag in the instance."""
-    cursor = conn.cursor()
-    try:
-        cursor.execute("SELECT id, parent_tag_id FROM smart_tags")
-        return {int(row[0]): (int(row[1]) if row[1] is not None else None)
-                for row in cursor.fetchall()}
-    finally:
-        cursor.close()
-
-
 def ancestors_of(parent_of: dict[int, int | None], tag_id: int) -> list[int]:
     """Chain from the immediate parent up to the root (excluding tag_id)."""
     chain: list[int] = []

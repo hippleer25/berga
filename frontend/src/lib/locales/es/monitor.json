@@ -55,7 +55,6 @@
 	"noData": "Sin estadísticas aún — ejecuta un recálculo tras las primeras capturas.",
 	"autoClassified": "Clasificación automática",
 	"autoClassifiedHint": "{pct}% de las publicaciones recientes de este feed se emparejaron automáticamente con tus etiquetas (más {manual} etiquetadas manualmente).",
-	"untagged": "sin ninguna etiqueta inteligente",
 	"dayMon": "Lun",
 	"dayTue": "Mar",
 	"dayWed": "Mié",

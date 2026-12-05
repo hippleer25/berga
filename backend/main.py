@@ -441,7 +441,7 @@ async def feed_monitor(request: Request, user=Depends(get_current_user)):
     if data.get("stale_stats", 0) > 0 and getattr(request.app.state, "arq", None):
         try:
             await request.app.state.arq.enqueue_job(
-                "refresh_feed_stats", _job_id="feed_stats_lazy_refresh"
+                "refresh_feed_stats", user_id=user["id"], _job_id="feed_stats_lazy_refresh"
             )
             data["refreshing"] = True
         except Exception:
@@ -480,7 +480,7 @@ def feed_monitor_recompute(body: FeedMonitorRecompute, user=Depends(get_current_
         finally:
             cursor.close()
 
-    results = compute_feed_stats(hashes)
+    results = compute_feed_stats(hashes, user["id"])
     return {"status": "ok", "updated": len(results)}
 
 
@@ -673,7 +673,9 @@ def _enrich_with_tags(items: list[dict], user_id: int) -> list[dict]:
                 "source": best["source"],
             }
             if best["source"] == "inherited":
-                entry["via"] = _tag_origin(tag_names, parent_of, tag_id, direct_ids)
+                origin = _tag_origin(tag_names, parent_of, tag_id, direct_ids)
+                if origin:
+                    entry["via"] = origin
             entries.append(entry)
         entries.sort(key=lambda e: e["name"].lower())
         item["tags"] = entries
@@ -1270,6 +1272,35 @@ class BulkTagRequest(BaseModel):
     item_ids: list[str]
 
 
+def _parse_json_list(val) -> list:
+    """Best-effort parse of a JSON-encoded list column (None-safe)."""
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    try:
+        parsed = json.loads(val)
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+# Tag fields whose edits change classification output — editing any of them
+# triggers a background re-evaluation of the user's smart tags.
+_CLASSIFICATION_FIELDS = {
+    "enabled_layers", "feed_scope", "folder_scope", "regex_pattern",
+    "regex_flags", "ai_include_terms", "ai_exclude_terms", "ai_threshold",
+    "ai_negate_threshold", "ai_reinforcement_enabled", "parent_tag_id",
+}
+
+
+def _tag_ai_ready(row: dict) -> bool:
+    """The AI layer only runs for tags that have include terms to seed/refresh
+    the centroid (reinforcement alone never matches without them)."""
+    return ("ai" in (row.get("enabled_layers") or "").split(",")
+            and bool(_parse_json_list(row.get("ai_include_terms"))))
+
+
 def _validate_tag_parent(conn, user_id: int, tag_id: int | None, parent_tag_id: int | None) -> None:
     """Parent must exist, belong to the user, and not create a cycle."""
     if parent_tag_id is None:
@@ -1321,6 +1352,7 @@ def list_tags(user: dict = Depends(get_current_user)):
             counts = {r["tag_id"]: r["n"] for r in cursor.fetchall()}
             for t in tags:
                 t["article_count"] = counts.get(t["id"], 0)
+                t["ai_ready"] = _tag_ai_ready(t)
             return {"tags": tags}
         finally:
             cursor.close()
@@ -1347,7 +1379,7 @@ def _generate_unique_tag_name(cursor, user_id: int, exclude_tag_id: int | None =
 
 
 @app.post("/api/tags")
-def create_tag(body: TagCreate, user: dict = Depends(get_current_user)):
+async def create_tag(body: TagCreate, request: Request, user: dict = Depends(get_current_user)):
     from database.init_db import get_db
     if body.regex_pattern:
         valid, err = validate_regex_pattern(body.regex_pattern)
@@ -1381,6 +1413,12 @@ def create_tag(body: TagCreate, user: dict = Depends(get_current_user)):
             )
             conn.commit()
             tag_id = cursor.lastrowid
+            # A new tag with auto layers configured classifies immediately.
+            if request.app.state.arq and (set(body.enabled_layers or []) - {"manual"}):
+                try:
+                    await request.app.state.arq.enqueue_job("refresh_auto_tags")
+                except Exception:
+                    pass
             cursor.execute(
                 "SELECT id, name, color, parent_tag_id, feed_scope, folder_scope, "
                 "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
@@ -1411,8 +1449,10 @@ async def update_tag(tag_id: int, body: TagUpdate, request: Request, user: dict 
     params = []
     import json
     reset_centroid = False
-    parent_changed = False
+    evaluation_needed = False
     for field, value in body.model_dump(exclude_unset=True).items():
+        if field in _CLASSIFICATION_FIELDS:
+            evaluation_needed = True
         if field == "enabled_layers" and isinstance(value, list):
             updates.append("enabled_layers = %s")
             params.append(",".join(value))
@@ -1429,7 +1469,6 @@ async def update_tag(tag_id: int, body: TagUpdate, request: Request, user: dict 
                 _validate_tag_parent(conn, user["id"], tag_id, value)
             updates.append("parent_tag_id = %s")
             params.append(value)
-            parent_changed = True
         elif field == "name":
             name = (value or "").strip()
             if not name:
@@ -1475,7 +1514,10 @@ async def update_tag(tag_id: int, body: TagUpdate, request: Request, user: dict 
                     delete_tag_phrase(tag_id)
                 except Exception:
                     pass
-            if parent_changed and request.app.state.arq:
+            # Re-classify in the background whenever a classification-relevant
+            # field changed (layers, scope, regex, thresholds, terms, parent) —
+            # without this, edits would only apply on the next cron/refresh.
+            if evaluation_needed and request.app.state.arq:
                 try:
                     await request.app.state.arq.enqueue_job("refresh_auto_tags")
                 except Exception:
@@ -1487,7 +1529,10 @@ async def update_tag(tag_id: int, body: TagUpdate, request: Request, user: dict 
                 "enabled_layers, centroid_manual_count, created_at, updated_at "
                 "FROM smart_tags WHERE id = %s", (tag_id,),
             )
-            return {"status": "success", "tag": cursor.fetchone()}
+            row = cursor.fetchone()
+            if row is not None:
+                row["ai_ready"] = _tag_ai_ready(row)
+            return {"status": "success", "tag": row}
         finally:
             cursor.close()
 
@@ -1611,7 +1656,9 @@ def article_tags(item_id: str, user: dict = Depends(get_current_user)):
             for tag_rows in grouped.values():
                 best = min(tag_rows, key=lambda r: _SOURCE_PRIORITY.get(r["source"], 99))
                 if best["source"] == "inherited":
-                    best["via"] = _tag_origin(tag_names, parent_of, best["tag_id"], direct_ids)
+                    origin = _tag_origin(tag_names, parent_of, best["tag_id"], direct_ids)
+                    if origin:
+                        best["via"] = origin
                 tags.append(best)
             return {"tags": tags}
         finally:

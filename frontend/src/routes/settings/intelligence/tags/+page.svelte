@@ -34,6 +34,7 @@
     ai_reinforcement_enabled: boolean | number;
     enabled_layers: string | null;
     centroid_manual_count: number;
+    ai_ready?: boolean | null;
     article_count?: number;
     created_at: string;
     updated_at: string;
@@ -206,11 +207,11 @@
     return tag.name?.trim() || get(t)('tags.unnamed');
   }
 
-  function layerBadges(tag: SmartTag): { key: string; icon: string }[] {
+  function layerBadges(tag: SmartTag): { key: string; icon: string; inactive: boolean }[] {
     const layers = (tag.enabled_layers || '').split(',').filter(Boolean);
     const keys = layers.filter(l => l !== 'manual');
     const icons: Record<string, string> = { feed: 'F', folder: 'D', regex: 'R', ai: 'A' };
-    return keys.map(k => ({ key: k, icon: icons[k] || k }));
+    return keys.map(k => ({ key: k, icon: icons[k] || k, inactive: k === 'ai' && tag.ai_ready === false }));
   }
 
   function hasLayer(key: string): boolean {
@@ -266,42 +267,48 @@
     scopeSearch = { feed: '', folder: '' };
   }
 
-  /** Per-field save: PUT only this field, merge response into the list. */
-  async function saveField(field: string, value: any) {
+  /** Per-field save: PUT one or more fields, merge response into the list. */
+  async function saveFields(fields: Record<string, any>) {
     if (!draft) return;
     const tagId = draft.id;
     const prev = tags.find(t => t.id === tagId);
-    busyFields = { ...busyFields, [field]: true };
-    delete fieldErrors[field];
+    const keys = Object.keys(fields);
+    keys.forEach(k => { busyFields = { ...busyFields, [k]: true }; delete fieldErrors[k]; });
     try {
       const res = await apiFetch(`/api/tags/${tagId}`, {
         method: 'PUT',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ [field]: value }),
+        body: JSON.stringify(fields),
       });
       const data = await res.json();
       if (!res.ok) {
-        fieldErrors = { ...fieldErrors, [field]: data.detail || `Error ${res.status}` };
-        // Revert the draft field to the persisted value.
-        if (prev && draft && draft.id === tagId) (draft as any)[field] = (prev as any)[field];
+        const detail = data.detail || `Error ${res.status}`;
+        keys.forEach(k => { fieldErrors = { ...fieldErrors, [k]: detail }; });
+        // Revert the draft fields to the persisted values.
+        keys.forEach(k => { if (prev && draft && draft.id === tagId) (draft as any)[k] = (prev as any)[k]; });
         return;
       }
       const updated = { ...prev, ...data.tag, article_count: prev?.article_count ?? 0 };
       tags = tags.map(t => (t.id === tagId ? updated : t));
       if (draft && draft.id === tagId) {
         Object.assign(draft, { ...updated, feed_scope: [...toArray(updated.feed_scope)], folder_scope: [...toArray(updated.folder_scope)] });
-        if (field === 'name') {
+        if (fields.name !== undefined) {
           // Server may have replaced an empty/clashing name with a fallback.
           draft.name = updated.name;
         }
-        if (field === 'regex_pattern') regexError = '';
+        if (fields.regex_pattern !== undefined) regexError = '';
       }
     } catch (err: any) {
-      fieldErrors = { ...fieldErrors, [field]: err.message || 'Network error' };
+      const message = err.message || 'Network error';
+      keys.forEach(k => { fieldErrors = { ...fieldErrors, [k]: message }; });
     } finally {
-      busyFields = { ...busyFields, [field]: false };
+      keys.forEach(k => { busyFields = { ...busyFields, [k]: false }; });
     }
+  }
+
+  function saveField(field: string, value: any) {
+    return saveFields({ [field]: value });
   }
 
   function saveName() {
@@ -372,8 +379,17 @@
     const exc = parse(aiExcludeText);
     draft.ai_include_terms = inc;
     draft.ai_exclude_terms = exc;
-    saveField('ai_include_terms', inc.length ? inc : null);
-    saveField('ai_exclude_terms', exc.length ? exc : null);
+    // One PUT with both fields avoids two interleaved saves (and resets the
+    // centroid only once on the server).
+    const fields: Record<string, any> = {};
+    const prev = tags.find(t => t.id === draft!.id);
+    if (JSON.stringify(toArray(prev?.ai_include_terms)) !== JSON.stringify(inc)) {
+      fields.ai_include_terms = inc.length ? inc : null;
+    }
+    if (JSON.stringify(toArray(prev?.ai_exclude_terms)) !== JSON.stringify(exc)) {
+      fields.ai_exclude_terms = exc.length ? exc : null;
+    }
+    if (Object.keys(fields).length) saveFields(fields);
   }
 
   function saveAiThreshold() {
@@ -542,7 +558,11 @@
 					<span class="tag-dot" style="background: {tag.color || '#3b82f6'}"></span>
 					<span class="tag-name" class:tag-name--unnamed={!tag.name?.trim()} class:tag-name--child={node.depth > 0}>{displayName(tag)}</span>
 					{#each layerBadges(tag) as badge (badge.key)}
-						<span class="layer-pill" title={$t(`tags.layer_${badge.key}`)}>{badge.icon}</span>
+						<span
+							class="layer-pill"
+							class:layer-pill--inactive={badge.inactive}
+							title={badge.inactive ? $t('tags.aiNotReady') : $t(`tags.layer_${badge.key}`)}
+						>{badge.icon}</span>
 					{/each}
 					{#if tag.article_count && tag.article_count > 0}
 						<span class="tag-count" title={$t('tags.articleCount', { values: { count: tag.article_count } })}>{tag.article_count}</span>
@@ -694,6 +714,7 @@
 									</div>
 									{#if regexError}<p class="error-text">{regexError}</p>{/if}
 									{#if fieldErrors.regex_pattern}<p class="error-text">{fieldErrors.regex_pattern}</p>{/if}
+									<p class="hint">{$t('tags.regexFlagsHint')}</p>
 								</div>
 							{/if}
 
@@ -703,6 +724,9 @@
 										<span class="field-label">{$t('tags.aiInclude')}</span>
 										<input type="text" bind:value={aiIncludeText} onblur={saveAiTerms} placeholder={$t('tags.aiIncludePlaceholder')} class="text-input" />
 									</label>
+									{#if !aiIncludeText.trim()}
+										<p class="hint hint-warn">{$t('tags.aiNotReady')}</p>
+									{/if}
 									<label class="field">
 										<span class="field-label">{$t('tags.aiExclude')}</span>
 										<input type="text" bind:value={aiExcludeText} onblur={saveAiTerms} placeholder={$t('tags.aiExcludePlaceholder')} class="text-input" />
@@ -810,6 +834,7 @@
 		color: color-mix(in oklch, var(--color-base-content) 55%, transparent);
 		background: transparent; cursor: default;
 	}
+	.layer-pill--inactive { opacity: 0.45; }
 	.tag-count { font-size: 10px; font-weight: 600; line-height: 1; padding: 3px 6px; border-radius: var(--ui-radius-full); flex-shrink: 0; background: color-mix(in oklch, var(--color-base-content) 8%, transparent); color: color-mix(in oklch, var(--color-base-content) 55%, transparent); cursor: default; }
 	.tag-reinforcement { font-size: 9px; font-weight: 700; line-height: 1; padding: 3px 6px; border-radius: var(--ui-radius-full); background: color-mix(in oklch, var(--color-accent) 15%, transparent); color: var(--color-accent); flex-shrink: 0; cursor: default; }
 
@@ -839,6 +864,7 @@
 	.detail-section { display: flex; flex-direction: column; gap: 10px; }
 	.kicker { font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; font-weight: 700; color: color-mix(in oklch, var(--color-base-content) 40%, transparent); margin: 0; }
 	.hint { font-size: 11px; line-height: 1.4; color: var(--ui-text-faint); margin: -4px 0 0; }
+	.hint-warn { color: var(--color-warning); margin: 0; }
 
 	.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: color-mix(in oklch, var(--color-base-content) 60%, transparent); min-width: 0; }
 	.field-label { font-weight: 600; }

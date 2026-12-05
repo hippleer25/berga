@@ -115,14 +115,16 @@ def _aggregate(item_ts: list[tuple[str, float]], now: float):
     }
 
 
-def _tag_stats(item_weekday: dict[str, int]):
+def _tag_stats(item_weekday: dict[str, int], user_id: int | None):
     """
     Returns (auto_items, manual_items, weekday_tag_counts).
 
     weekday_tag_counts maps tag_id -> [7] using each item's *primary* tag so a
     post carrying several tags is counted once per weekday stack.
+    user_id scopes the article_tags query to one user's tags; None (feed with
+    no subscriber) skips tag stats entirely.
     """
-    if not item_weekday:
+    if not item_weekday or user_id is None:
         return 0, 0, {}
 
     auto_items: set[str] = set()
@@ -141,9 +143,9 @@ def _tag_stats(item_weekday: dict[str, int]):
                         f"""
                         SELECT item_id, tag_id, source, confidence
                         FROM article_tags
-                        WHERE item_id IN ({placeholders})
+                        WHERE user_id = %s AND item_id IN ({placeholders})
                         """,
-                        chunk,
+                        [user_id] + chunk,
                     )
                     for item_id, tag_id, source, confidence in cursor.fetchall():
                         item_id = str(item_id)
@@ -220,10 +222,32 @@ def _upsert_feed_stats(sha: str, agg: dict, auto_c: int, manual_c: int,
             cursor.close()
 
 
-def compute_feed_stats(feed_hashes: list[str]) -> dict[str, dict]:
+def _first_subscriber_sync(feed_sha256: str) -> int | None:
+    """Lowest user_id subscribed to the feed (global jobs have no user context)."""
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "SELECT user_id FROM user_subscriptions "
+                    "WHERE feed_sha256 = %s ORDER BY user_id LIMIT 1",
+                    (feed_sha256,),
+                )
+                row = cursor.fetchone()
+                return int(row[0]) if row else None
+            finally:
+                cursor.close()
+    except Exception:
+        logger.warning("Could not resolve stats user for %s", feed_sha256[:8], exc_info=True)
+        return None
+
+
+def compute_feed_stats(feed_hashes: list[str], user_id: int | None = None) -> dict[str, dict]:
     """
     Compute + persist stats for the given feeds (chunks the corpus to bound
-    Qdrant load). Returns {feed_sha256: stats_dict} for the successful ones.
+    Qdrant load). user_id scopes smart-tag coverage to one user's tags;
+    when omitted, each feed falls back to its first subscriber. Returns
+    {feed_sha256: stats_dict} for the successful ones.
     """
     if not feed_hashes:
         return {}
@@ -237,7 +261,8 @@ def compute_feed_stats(feed_hashes: list[str]) -> dict[str, dict]:
         try:
             item_ts = _scroll_feed_item_ts(client, sha, min_ts)
             agg = _aggregate(item_ts, now)
-            auto_c, manual_c, weekday_tag = _tag_stats(agg.pop("item_weekday"))
+            uid = user_id if user_id is not None else _first_subscriber_sync(sha)
+            auto_c, manual_c, weekday_tag = _tag_stats(agg.pop("item_weekday"), uid)
             agg["classified_auto"] = auto_c
             agg["classified_manual"] = manual_c
             agg["classified_pct"] = (

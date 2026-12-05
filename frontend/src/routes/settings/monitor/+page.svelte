@@ -92,7 +92,6 @@
 	let summary = $state<Record<Status, number>>({ ok: 0, failing: 0, dead: 0, silent: 0, unknown: 0 });
 	let loading = $state(true);
 	let loadError = $state('');
-	let hasSmartTags = $state(false);
 	let refreshing = $state(false);
 	let refreshPolls = 0;
 
@@ -202,7 +201,6 @@
 			if (!res.ok) throw new Error(data.detail || get(t)('monitor.error'));
 			feeds = data.feeds || [];
 			summary = data.summary || summary;
-			hasSmartTags = !!data.has_smart_tags;
 			refreshing = !!data.refreshing;
 			if (refreshing) scheduleRefreshPoll();
 		} catch (err: any) {

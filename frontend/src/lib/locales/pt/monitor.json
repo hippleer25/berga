@@ -55,7 +55,6 @@
 	"noData": "Sem estatísticas ainda — rode um recálculo após as primeiras coletas.",
 	"autoClassified": "Classificação automática",
 	"autoClassifiedHint": "{pct}% dos posts recentes deste feed foram casados com suas tags automaticamente (mais {manual} marcados manualmente).",
-	"untagged": "sem nenhuma tag inteligente",
 	"dayMon": "Seg",
 	"dayTue": "Ter",
 	"dayWed": "Qua",

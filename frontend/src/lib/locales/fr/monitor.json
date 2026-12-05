@@ -55,7 +55,6 @@
 	"noData": "Pas encore de statistiques — relancez un calcul après les premières récupérations.",
 	"autoClassified": "Classé automatiquement",
 	"autoClassifiedHint": "{pct}% des publications récentes de ce flux ont été associées automatiquement à vos tags (plus {manual} marquées manuellement).",
-	"untagged": "affecté à aucun tag intelligent",
 	"dayMon": "Lun",
 	"dayTue": "Mar",
 	"dayWed": "Mer",

@@ -245,16 +245,3 @@ def delete_tag_phrase(tag_id: int) -> None:
         )
     except Exception:
         logger.warning("Could not delete tag phrase vector for tag_id=%d", tag_id)
-
-
-def search_tag_phrases(vector: list[float], limit: int = 10, threshold: float = 0.0) -> list:
-    client = get_qdrant_client()
-    response = client.query_points(
-        collection_name=TAG_PHRASES_COLLECTION,
-        query=vector,
-        limit=limit,
-        score_threshold=threshold if threshold > 0.0 else None,
-        with_payload=True,
-        with_vectors=False,
-    )
-    return response.points

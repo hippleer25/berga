@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT = int(os.getenv("FEED_PARSE_MAX_CONCURRENT", "2"))
 STALE_HOURS = int(os.getenv("FEED_STALE_HOURS", "6"))
+# Max articles a single smart tag's AI layer may classify per evaluation.
+SMART_TAG_AI_MATCH_LIMIT = int(os.getenv("SMART_TAG_AI_MATCH_LIMIT", "500"))
 _raw_cron = os.getenv("FEED_REFRESH_CRON_HOURS", "0,6,12,18").strip()
 REFRESH_CRON_HOURS = {int(h) for h in _raw_cron.split(",")} if _raw_cron else {0, 6, 12, 18}
 
@@ -210,12 +212,14 @@ async def refresh_all_publisher_freq(ctx):
     return {"updated": updated}
 
 
-async def refresh_feed_stats(ctx, feed_sha256: str | None = None):
+async def refresh_feed_stats(ctx, feed_sha256: str | None = None, user_id: int | None = None):
     """
     Recompute per-feed posting statistics (posts/week, weekday histogram,
     weekly trend, auto-tag coverage) into the feed_stats table.
     Pass feed_sha256 to recompute a single feed (e.g. after a URL fix),
     otherwise the whole corpus is processed. Cron'd daily at 05:00.
+    user_id scopes smart-tag coverage counts to one user's tags; without it
+    each feed falls back to its first subscriber.
     """
     from feed.stats import compute_feed_stats
 
@@ -237,7 +241,7 @@ async def refresh_feed_stats(ctx, feed_sha256: str | None = None):
         # Chunk to bound Qdrant scroll pressure per call.
         results: dict = {}
         for start in range(0, len(hashes), 20):
-            results.update(compute_feed_stats(hashes[start:start + 20]))
+            results.update(compute_feed_stats(hashes[start:start + 20], user_id=user_id))
         return results
 
     results = await asyncio.to_thread(_compute)
@@ -282,7 +286,7 @@ async def parse_single_feed_for_user(ctx, user_id: int, feed_url: str):
         import hashlib
         from feed.stats import compute_feed_stats
         sha = hashlib.sha256(feed_url.encode()).hexdigest()
-        await asyncio.to_thread(compute_feed_stats, [sha])
+        await asyncio.to_thread(compute_feed_stats, [sha], user_id=user_id)
     except Exception:
         logger.warning("stats refresh after parse failed for %s", feed_url, exc_info=True)
 
@@ -736,25 +740,44 @@ def _evaluate_tags_list(tags: list[dict], client, BATCH_SIZE: int = 256) -> dict
 
                 from qdrant_client.http.models import SearchParams, QuantizationSearchParams
 
-                response = client.query_points(
-                    collection_name=COLLECTION_NAME,
-                    query=centroid.tolist(),
-                    query_filter=ai_filter,
-                    limit=500,
-                    score_threshold=threshold,
-                    search_params=SearchParams(
-                        quantization=QuantizationSearchParams(
-                            rescore=True,
-                            ignore=False,
+                # Paginate so large corpora are fully classified; the total
+                # per-tag match budget is env-tunable (SMART_TAG_AI_MATCH_LIMIT).
+                ai_hits = []
+                fetch_offset = 0
+                while True:
+                    page_size = min(500, SMART_TAG_AI_MATCH_LIMIT - len(ai_hits))
+                    if page_size <= 0:
+                        break
+                    response = client.query_points(
+                        collection_name=COLLECTION_NAME,
+                        query=centroid.tolist(),
+                        query_filter=ai_filter,
+                        limit=page_size,
+                        offset=fetch_offset,
+                        score_threshold=threshold,
+                        search_params=SearchParams(
+                            quantization=QuantizationSearchParams(
+                                rescore=True,
+                                ignore=False,
+                            ),
                         ),
-                    ),
-                    with_payload=True,
-                    with_vectors=False,
-                )
+                        with_payload=True,
+                        with_vectors=False,
+                    )
+                    page_hits = list(response.points)
+                    ai_hits.extend(page_hits)
+                    if len(page_hits) < page_size:
+                        break
+                    fetch_offset += page_size
+                if len(ai_hits) >= SMART_TAG_AI_MATCH_LIMIT:
+                    logger.info(
+                        "Tag %d: AI matches hit the %d-result cap — raise SMART_TAG_AI_MATCH_LIMIT to classify more",
+                        tag_id, SMART_TAG_AI_MATCH_LIMIT,
+                    )
 
                 ai_batch: list[tuple] = []
                 if exclude_vectors:
-                    ids_to_check = [str(h.id) for h in response.points]
+                    ids_to_check = [str(h.id) for h in ai_hits]
                     retrieved = client.retrieve(
                         collection_name=COLLECTION_NAME,
                         ids=ids_to_check,
@@ -764,7 +787,7 @@ def _evaluate_tags_list(tags: list[dict], client, BATCH_SIZE: int = 256) -> dict
                 else:
                     vec_map = {}
 
-                for hit in response.points:
+                for hit in ai_hits:
                     pid = str(hit.id)
                     if exclude_vectors:
                         art_vec = vec_map.get(pid)
@@ -911,13 +934,15 @@ def _evaluate_tags_sync() -> dict:
     with get_db() as conn:
         cursor = conn.cursor(dictionary=True)
         try:
+            # Every tag is fetched, including tags with all layers disabled:
+            # the per-user wipe in _evaluate_tags_list must run for them too,
+            # otherwise their stale auto rows would never be removed.
             cursor.execute(
                 "SELECT id, user_id, name, feed_scope, folder_scope, "
                 "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
                 "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
                 "enabled_layers, centroid_vector, centroid_manual_count "
-                "FROM smart_tags WHERE enabled_layers IS NOT NULL "
-                "AND enabled_layers != ''"
+                "FROM smart_tags"
             )
             tags = cursor.fetchall()
         finally:
@@ -957,13 +982,14 @@ def _evaluate_tags_for_users_sync(user_ids: list[int]) -> dict:
     with get_db() as conn:
         cursor = conn.cursor(dictionary=True)
         try:
+            # All tags of the target users (disabled layers included) so the
+            # per-user wipe clears stale auto rows from disabled tags too.
             cursor.execute(
                 "SELECT id, user_id, name, feed_scope, folder_scope, "
                 "regex_pattern, regex_flags, ai_include_terms, ai_exclude_terms, "
                 "ai_threshold, ai_negate_threshold, ai_reinforcement_enabled, "
                 "enabled_layers, centroid_vector, centroid_manual_count "
-                f"FROM smart_tags WHERE enabled_layers IS NOT NULL "
-                f"AND enabled_layers != '' AND user_id IN ({fmt})",
+                f"FROM smart_tags WHERE user_id IN ({fmt})",
                 user_ids,
             )
             tags = cursor.fetchall()
@@ -978,11 +1004,6 @@ def _evaluate_tags_for_users_sync(user_ids: list[int]) -> dict:
 
 async def refresh_auto_tags(ctx):
     result = await asyncio.to_thread(_evaluate_tags_sync)
-    return result
-
-
-async def refresh_auto_tags_for_users(ctx, user_ids: list[int]):
-    result = await asyncio.to_thread(_evaluate_tags_for_users_sync, user_ids)
     return result
 
 
@@ -1142,7 +1163,6 @@ class WorkerSettings:
         reembed_all,
         reimage_all,
         refresh_auto_tags,
-        refresh_auto_tags_for_users,
         generate_chat_title,
         create_database_backup,
     ]

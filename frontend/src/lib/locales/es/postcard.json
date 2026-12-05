@@ -8,7 +8,6 @@
   "save": "Guardar",
   "unsave": "Quitar de guardados",
   "tag": "Etiquetar",
-  "untag": "Quitar etiqueta",
   "noTagsYet": "Aún no hay etiquetas",
   "autoTag": "Automática",
   "autoTagTooltip": "Tag aplicada automáticamente — no se puede quitar aquí",

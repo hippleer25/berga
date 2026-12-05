@@ -55,7 +55,6 @@
 	"noData": "Noch keine Statistiken — rechne nach den ersten Abrufen einmal neu.",
 	"autoClassified": "Automatisch klassifiziert",
 	"autoClassifiedHint": "{pct}% der aktuellen Posts dieses Feeds wurden automatisch mit deinen Tags verknüpft (dazu {manual} manuell markiert).",
-	"untagged": "von keiner Smart-Tag erfasst",
 	"dayMon": "Mo",
 	"dayTue": "Di",
 	"dayWed": "Mi",

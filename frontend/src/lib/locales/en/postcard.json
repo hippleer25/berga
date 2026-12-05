@@ -8,7 +8,6 @@
   "save": "Save",
   "unsave": "Unsave",
   "tag": "Tag",
-  "untag": "Remove tag",
   "noTagsYet": "No tags yet",
   "autoTag": "Automatic",
   "autoTagTooltip": "Auto-applied tag — cannot be removed here",

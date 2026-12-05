@@ -55,7 +55,6 @@
 	"noData": "No stats yet — run a recompute after the first fetches.",
 	"autoClassified": "Auto-classified",
 	"autoClassifiedHint": "{pct}% of this feed's recent posts were matched to your tags automatically (plus {manual} manually tagged).",
-	"untagged": "not tagged by any smart tag",
 	"dayMon": "Mon",
 	"dayTue": "Tue",
 	"dayWed": "Wed",
