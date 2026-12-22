@@ -33,12 +33,14 @@
 		multiPane ? gridTemplate($columnsLayout.panes, $columnsLayout.widths) : '1fr'
 	);
 
-	const AUTH_ROUTES = ['/', '/login', '/signup'];
-	const isAuthRoute = $derived(AUTH_ROUTES.includes($page.url.pathname));
+	// Routes rendered without the tab shell: auth screens plus static
+	// standalone pages (design-system showcase).
+	const STANDALONE_ROUTES = ['/', '/login', '/signup', '/ui-test'];
+	const isStandalone = $derived(STANDALONE_ROUTES.includes($page.url.pathname));
 	// Optimistic: render the tab layer before the session check resolves,
 	// hide it only once the backend confirms the user is logged out.
 	const showTabsLayer = $derived(
-		!isAuthRoute && (!$sessionChecked || $sessionLoggedIn)
+		!isStandalone && (!$sessionChecked || $sessionLoggedIn)
 	);
 
 	// Leaving the stacked-screen world resets the unwind base.
@@ -61,7 +63,7 @@
 			goto(base, { replaceState: true });
 			return;
 		}
-		if (isTab || AUTH_ROUTES.includes(path)) resetScreenStack();
+		if (isTab || STANDALONE_ROUTES.includes(path)) resetScreenStack();
 	});
 
 	// Service worker registers silently and auto-updates in the background
