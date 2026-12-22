@@ -18,10 +18,23 @@
 		applyBorder,
 		applyPageBg,
 		getSavedPageBg,
-		type PageBg,
+		applySurfaceFill,
+		getSavedSurfaceFill,
+		applyFieldFillOpacity,
+		applyBorderStrength,
+		applyShadowStrength,
 		uiRadiusSurface,
 		uiRadiusControl,
 		uiRadiusChip,
+		uiSurfaceFill,
+		uiFieldFillOpacity,
+		uiBorderStrength,
+		uiShadowStrength,
+		FIELD_OPACITY_DEFAULT,
+		BORDER_STRENGTH_DEFAULT,
+		SHADOW_STRENGTH_DEFAULT,
+		type SurfaceFill,
+		type PageBg,
 		uiGlass,
 		uiAccent,
 		uiBorderOn,
@@ -73,6 +86,10 @@
 		'ui-radius', // legacy single-knob key
 		'ui-page-bg',
 		'ui-accent',
+		'ui-surface-fill',
+		'ui-field-fill-opacity',
+		'ui-border-strength',
+		'ui-shadow-strength',
 	];
 
 	const FONT_CATEGORIES: FontCategory[] = ['page-title', 'post-title', 'article-body', 'ui'];
@@ -84,6 +101,13 @@
 	];
 
 	const PAGE_BGS: PageBg[] = ['theme', 'white', 'berga-white', 'berga-gray', 'dark', 'amoled'];
+
+	const FILLS: Array<{ id: SurfaceFill; label: string }> = [
+		{ id: 'gray', label: 'Gray' },
+		{ id: 'soft', label: 'Soft' },
+		{ id: 'white', label: 'White' },
+		{ id: 'transparent', label: 'Flat' },
+	];
 
 	let theme = $state('berga');
 	let pageBg = $state<PageBg>('theme');
@@ -145,6 +169,14 @@
 		applyPageBg('theme', false);
 		pageBg = 'theme';
 		applyTheme(theme, false);
+		uiSurfaceFill.set('gray');
+		applySurfaceFill('gray', false);
+		uiFieldFillOpacity.set(FIELD_OPACITY_DEFAULT);
+		applyFieldFillOpacity(FIELD_OPACITY_DEFAULT, false);
+		uiBorderStrength.set(BORDER_STRENGTH_DEFAULT);
+		applyBorderStrength(BORDER_STRENGTH_DEFAULT, false);
+		uiShadowStrength.set(SHADOW_STRENGTH_DEFAULT);
+		applyShadowStrength(SHADOW_STRENGTH_DEFAULT, false);
 		setMode($uiDesignMode);
 		refreshOverrideCount();
 	}
@@ -159,6 +191,23 @@
 
 	function pushAccent(hex: string | null) {
 		applyAccent(hex, true);
+	}
+
+	function pushFill(v: SurfaceFill) {
+		uiSurfaceFill.set(v);
+		applySurfaceFill(v, true);
+	}
+
+	function pushFillOpacity() {
+		applyFieldFillOpacity($uiFieldFillOpacity, true);
+	}
+
+	function pushBorderStrength() {
+		applyBorderStrength($uiBorderStrength, true);
+	}
+
+	function pushShadowStrength() {
+		applyShadowStrength($uiShadowStrength, true);
 	}
 
 	/* Resolved token values, displayed under each palette swatch. */
@@ -355,6 +404,56 @@
 			</div>
 
 			<div class="lab-group">
+				<span class="lab-label">Fill</span>
+				<div class="seg" role="group" aria-label="Surface fill">
+					{#each FILLS as f (f.id)}
+						<button
+							type="button"
+							aria-pressed={$uiSurfaceFill === f.id}
+							onclick={() => pushFill(f.id)}
+						>
+							{f.label}
+						</button>
+					{/each}
+				</div>
+				<label class="lab-slider">
+					<span>Opacity</span>
+					<input
+						type="range"
+						min="0"
+						max="100"
+						bind:value={$uiFieldFillOpacity}
+						onchange={pushFillOpacity}
+					/>
+				</label>
+			</div>
+
+			<div class="lab-group">
+				<span class="lab-label">Relief</span>
+				<label class="lab-slider">
+					<span>Border</span>
+					<input
+						type="range"
+						min="10"
+						max="40"
+						bind:value={$uiBorderStrength}
+						onchange={pushBorderStrength}
+					/>
+				</label>
+				<label class="lab-slider">
+					<span>Shadow</span>
+					<input
+						type="range"
+						min="0.5"
+						max="2"
+						step="0.1"
+						bind:value={$uiShadowStrength}
+						onchange={pushShadowStrength}
+					/>
+				</label>
+			</div>
+
+			<div class="lab-group">
 				<span class="lab-label">Saved</span>
 				<span class="ui-pill" class:lab-warn={overrideCount > 0}>
 					{overrideCount === 0 ? 'no overrides' : `${overrideCount} override${overrideCount === 1 ? '' : 's'}`}
@@ -383,6 +482,10 @@
 				</span>
 				<span class="ui-pill">border {$uiBorderOn ? 'on' : 'off'}</span>
 				<span class="ui-pill">glass {$uiGlass ? 'on' : 'off'}</span>
+				<span class="ui-pill">
+					fill {$uiSurfaceFill} {$uiFieldFillOpacity}% · border {$uiBorderStrength}% · shadow
+					×{$uiShadowStrength}
+				</span>
 				<span class="ui-pill" class:lab-warn={overrideCount > 0}>
 					{overrideCount === 0 ? 'no saved overrides' : `${overrideCount} saved override${overrideCount === 1 ? '' : 's'}`}
 				</span>
@@ -756,8 +859,11 @@
 				<h2>Relief &amp; radius</h2>
 			</div>
 			<p class="note">
-				Relief, not flatness — but short radius, low spread. Switch the mode or drag the
-				radius sliders in the bar above and watch the scale respond.
+				Relief, not flatness — but short radius, low spread. The lab bar drives everything
+				live: <b>Fill</b> (Gray/Soft/White/Flat) and <b>Opacity</b> repaint the field and
+				control surfaces, <b>Border</b> sets the structural border tone, <b>Shadow</b>
+				scales the near/fast shadow layers. Try White + Opacity 100 + Shadow ×1.5 for the
+				flat modern look; Gray + Shadow ×0.7 for the quiet editorial one.
 			</p>
 			<div class="relief-grid">
 				<div class="relief-tile" style:box-shadow="var(--ui-shadow-1)">shadow-1</div>
@@ -2571,8 +2677,8 @@
 		display: flex;
 		align-items: center;
 		gap: 12px;
-		background: color-mix(in oklch, var(--color-base-200) 50%, transparent);
-		border: 1px solid var(--color-base-300);
+		background: color-mix(in oklch, var(--ui-field-fill) var(--ui-field-fill-opacity, 72%), transparent);
+		border: 1px solid var(--ui-border-color);
 		border-radius: var(--ui-radius-sm);
 		padding: 0 16px;
 		height: 46px;

@@ -346,8 +346,8 @@ const res = await apiFetch(
         display: flex;
         align-items: center;
         gap: 12px;
-        background: color-mix(in oklch, var(--color-base-200) 50%, transparent);
-        border: 1px solid var(--color-base-300);
+        background: color-mix(in oklch, var(--ui-field-fill) var(--ui-field-fill-opacity, 72%), transparent);
+        border: 1px solid var(--ui-border-color);
         border-radius: var(--ui-radius-sm);
         padding: 0 16px;
         height: 46px;

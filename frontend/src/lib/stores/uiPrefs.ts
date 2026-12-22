@@ -574,6 +574,97 @@ export const uiDockHeightPct: Writable<number> = writable(getSavedDockHeightPct(
 export const uiDockSpacingPct: Writable<number> = writable(getSavedDockSpacingPct());
 export const uiDockShadowPct: Writable<number> = writable(getSavedDockShadowPct());
 
+/* ── Surface fill (fields + controls) ───────────────────────────────────── */
+
+export type SurfaceFill = 'gray' | 'soft' | 'white' | 'transparent';
+const FILL_KEY = 'ui-surface-fill';
+const FILL_VALUES: SurfaceFill[] = ['gray', 'soft', 'white', 'transparent'];
+
+export function applySurfaceFill(v: SurfaceFill, persist = false) {
+	if (!browser) return;
+	const root = document.documentElement;
+	if (v === 'gray') root.removeAttribute('data-fill');
+	else root.setAttribute('data-fill', v);
+	if (persist) {
+		if (v === 'gray') localStorage.removeItem(FILL_KEY);
+		else localStorage.setItem(FILL_KEY, v);
+	}
+}
+
+export function getSavedSurfaceFill(): SurfaceFill {
+	if (!browser) return 'gray';
+	const v = localStorage.getItem(FILL_KEY) as SurfaceFill | null;
+	return v && FILL_VALUES.includes(v) ? v : 'gray';
+}
+
+export const uiSurfaceFill: Writable<SurfaceFill> = writable(getSavedSurfaceFill());
+
+/* ── Field wash opacity ─────────────────────────────────────────────────── */
+
+export const FIELD_OPACITY_MIN = 0;
+export const FIELD_OPACITY_MAX = 100;
+export const FIELD_OPACITY_DEFAULT = 72;
+const FIELD_OPACITY_KEY = 'ui-field-fill-opacity';
+
+export function applyFieldFillOpacity(pct: number, persist = false) {
+	if (!browser) return;
+	const v = clamp(pct, FIELD_OPACITY_MIN, FIELD_OPACITY_MAX);
+	document.documentElement.style.setProperty('--ui-field-fill-opacity', `${v}%`);
+	if (persist) localStorage.setItem(FIELD_OPACITY_KEY, String(v));
+}
+
+export function getSavedFieldFillOpacity(): number {
+	return readRadius(FIELD_OPACITY_KEY, FIELD_OPACITY_MIN, FIELD_OPACITY_MAX, FIELD_OPACITY_DEFAULT);
+}
+
+export const uiFieldFillOpacity: Writable<number> = writable(getSavedFieldFillOpacity());
+
+/* ── Border strength (% of base-content in the border tone) ────────────── */
+
+export const BORDER_STRENGTH_MIN = 10;
+export const BORDER_STRENGTH_MAX = 40;
+export const BORDER_STRENGTH_DEFAULT = 16;
+const BORDER_STRENGTH_KEY = 'ui-border-strength';
+
+export function applyBorderStrength(pct: number, persist = false) {
+	if (!browser) return;
+	const v = clamp(Math.round(pct), BORDER_STRENGTH_MIN, BORDER_STRENGTH_MAX);
+	document.documentElement.style.setProperty('--ui-border-strength', `${v}%`);
+	if (persist) localStorage.setItem(BORDER_STRENGTH_KEY, String(v));
+}
+
+export function getSavedBorderStrength(): number {
+	return readRadius(BORDER_STRENGTH_KEY, BORDER_STRENGTH_MIN, BORDER_STRENGTH_MAX, BORDER_STRENGTH_DEFAULT);
+}
+
+export const uiBorderStrength: Writable<number> = writable(getSavedBorderStrength());
+
+/* ── Shadow strength (multiplier on near/far shadow opacities) ─────────── */
+
+export const SHADOW_STRENGTH_MIN = 0.5;
+export const SHADOW_STRENGTH_MAX = 2;
+export const SHADOW_STRENGTH_DEFAULT = 1;
+const SHADOW_STRENGTH_KEY = 'ui-shadow-strength';
+
+export function applyShadowStrength(x: number, persist = false) {
+	if (!browser) return;
+	const v = clamp(x, SHADOW_STRENGTH_MIN, SHADOW_STRENGTH_MAX);
+	const root = document.documentElement;
+	root.style.setProperty('--ui-shadow-near-op', `${Math.round(10 * v)}%`);
+	root.style.setProperty('--ui-shadow-far-op', `${Math.round(32 * v)}%`);
+	if (persist) localStorage.setItem(SHADOW_STRENGTH_KEY, String(v));
+}
+
+export function getSavedShadowStrength(): number {
+	if (!browser) return SHADOW_STRENGTH_DEFAULT;
+	const v = Number(localStorage.getItem(SHADOW_STRENGTH_KEY));
+	return Number.isFinite(v) && v >= SHADOW_STRENGTH_MIN && v <= SHADOW_STRENGTH_MAX
+		? v
+		: SHADOW_STRENGTH_DEFAULT;
+}
+
+export const uiShadowStrength: Writable<number> = writable(getSavedShadowStrength());
+
 /* ── Frosted glass ──────────────────────────────────────────────────────── */
 
 const GLASS_KEY = 'ui-glass';
@@ -647,7 +738,7 @@ export const BORDER_WIDTH_MIN = 1;
 export const BORDER_WIDTH_MAX = 3;
 
 function defaultBorderColor(): string {
-	return `color-mix(in oklch, var(--color-base-content) 24%, transparent)`;
+	return `color-mix(in oklch, var(--color-base-content) var(--ui-border-strength, 16%), transparent)`;
 }
 
 export function applyBorder(
@@ -1000,6 +1091,10 @@ export function initUiPrefs() {
 	applyRadiusControls(getSavedRadiusControl());
 	applyRadiusChips(getSavedRadiusChip());
 	applyHoverRadius(getSavedHoverRadius());
+	applySurfaceFill(getSavedSurfaceFill());
+	applyFieldFillOpacity(getSavedFieldFillOpacity());
+	applyBorderStrength(getSavedBorderStrength());
+	applyShadowStrength(getSavedShadowStrength());
 	applyNavStyle(getSavedNavStyle());
 	applyDesktopNav(getSavedDesktopNav());
 	applyDockWidthVmin(getSavedDockWidthVmin());
