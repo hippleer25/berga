@@ -724,6 +724,10 @@ textarea:focus:not(:focus-visible) {
 	--ui-control-fill: transparent;
 }
 
+/* 'login' mirrors the login/signup screen recipe (base-200 @ 50% wash —
+   .custom-input). The wash opacity half is applied by JS when the preset
+   is chosen, since the inline opacity knob outranks attribute blocks. */
+
 /* ── Frosted glass off → solid surfaces ─────────────────────────────────── */
 [data-glass="off"] {
   --glass-blur: none;

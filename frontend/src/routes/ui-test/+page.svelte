@@ -106,6 +106,7 @@
 		{ id: 'gray', label: 'Gray' },
 		{ id: 'soft', label: 'Soft' },
 		{ id: 'white', label: 'White' },
+		{ id: 'login', label: 'Login' },
 		{ id: 'transparent', label: 'Flat' },
 	];
 
@@ -196,6 +197,12 @@
 	function pushFill(v: SurfaceFill) {
 		uiSurfaceFill.set(v);
 		applySurfaceFill(v, true);
+		// The login recipe is base-200 @ 50% wash — pin the opacity knob to
+		// complete the look when this preset is chosen.
+		if (v === 'login') {
+			uiFieldFillOpacity.set(50);
+			applyFieldFillOpacity(50, true);
+		}
 	}
 
 	function pushFillOpacity() {
@@ -860,10 +867,11 @@
 			</div>
 			<p class="note">
 				Relief, not flatness — but short radius, low spread. The lab bar drives everything
-				live: <b>Fill</b> (Gray/Soft/White/Flat) and <b>Opacity</b> repaint the field and
-				control surfaces, <b>Border</b> sets the structural border tone, <b>Shadow</b>
-				scales the near/fast shadow layers. Try White + Opacity 100 + Shadow ×1.5 for the
-				flat modern look; Gray + Shadow ×0.7 for the quiet editorial one.
+				live: <b>Fill</b> (Gray/Soft/White/Login/Flat) and <b>Opacity</b> repaint the field
+				and control surfaces, <b>Border</b> sets the structural border tone, <b>Shadow</b>
+				scales the near/far shadow layers. <b>Login</b> is the exact login-screen recipe
+				(base-200 @ 50%); pair it with Border ≈ 30% to complete the look. Also try White +
+				Opacity 100 + Shadow ×1.5 for the flat modern one.
 			</p>
 			<div class="relief-grid">
 				<div class="relief-tile" style:box-shadow="var(--ui-shadow-1)">shadow-1</div>

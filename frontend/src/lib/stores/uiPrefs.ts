@@ -576,9 +576,9 @@ export const uiDockShadowPct: Writable<number> = writable(getSavedDockShadowPct(
 
 /* ── Surface fill (fields + controls) ───────────────────────────────────── */
 
-export type SurfaceFill = 'gray' | 'soft' | 'white' | 'transparent';
+export type SurfaceFill = 'gray' | 'soft' | 'white' | 'transparent' | 'login';
 const FILL_KEY = 'ui-surface-fill';
-const FILL_VALUES: SurfaceFill[] = ['gray', 'soft', 'white', 'transparent'];
+const FILL_VALUES: SurfaceFill[] = ['gray', 'soft', 'white', 'transparent', 'login'];
 
 export function applySurfaceFill(v: SurfaceFill, persist = false) {
 	if (!browser) return;
